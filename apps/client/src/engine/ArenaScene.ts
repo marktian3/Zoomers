@@ -1,0 +1,648 @@
+import * as THREE from 'three';
+import {
+  ARENA_FLOOR_TILE_SIZE,
+  ARENA_PLAYABLE_HALF,
+  ARENA_VISUAL_HALF,
+  ARENA_VISUAL_SIZE,
+  CHASE_CAMERA_DISTANCE,
+  CHASE_CAMERA_HEIGHT_OFFSET,
+  CHASE_CAMERA_PITCH_DEG,
+  CHASE_CAMERA_SMOOTH_SEC,
+  SPECTATE_CAMERA_DISTANCE,
+  SPECTATE_CAMERA_FOV_DEG,
+  SPECTATE_DELAY_MS,
+  SPECTATE_TRANSITION_MS,
+  normalizeAngle,
+  shortestAngleDelta,
+  type BarrierPoint,
+  type CycleState,
+} from '@zoomers/shared';
+
+export type SceneCameraMode = 'lobby' | 'chase' | 'spectate_transition' | 'spectate';
+
+interface VisualCycle {
+  playerId: string;
+  group: THREE.Group;
+  bodyMaterials: THREE.MeshStandardMaterial[];
+  flameMesh: THREE.Mesh;
+  color: THREE.Color;
+  // Interpolation state
+  x: number;
+  z: number;
+  heading: number;
+  targetX: number;
+  targetZ: number;
+  targetHeading: number;
+  alive: boolean;
+  boosting: boolean;
+}
+
+interface ExplosionParticle {
+  mesh: THREE.Mesh;
+  vx: number;
+  vy: number;
+  vz: number;
+  life: number;
+  maxLife: number;
+}
+
+const MAX_BARRIERS = 16000;
+const CHASE_FOV = 46;
+const CHASE_PITCH_RAD = (CHASE_CAMERA_PITCH_DEG * Math.PI) / 180;
+const CHASE_HORIZ_DIST = CHASE_CAMERA_DISTANCE * Math.cos(CHASE_PITCH_RAD);
+const CHASE_VERT_HEIGHT = CHASE_CAMERA_DISTANCE * Math.sin(CHASE_PITCH_RAD);
+const SPECTATE_HEIGHT = SPECTATE_CAMERA_DISTANCE + 7; // Slight margin so 72x72 walls stay fully inside 16:9 viewport
+const BOOST_TINT_COLOR = new THREE.Color('#80c0ff');
+
+export class ArenaScene {
+  private readonly renderer: THREE.WebGLRenderer;
+  private readonly scene: THREE.Scene;
+  private readonly camera: THREE.PerspectiveCamera;
+  private readonly resizeObserver: ResizeObserver;
+
+  private readonly cycles = new Map<string, VisualCycle>();
+  private readonly playerColors = new Map<string, string>();
+  private readonly explosions: ExplosionParticle[] = [];
+
+  // Instanced barriers (single draw call for thousands of trail barrier panels)
+  private readonly barrierMesh: THREE.InstancedMesh;
+  private readonly barrierDummy = new THREE.Object3D();
+  private readonly barrierColorTmp = new THREE.Color();
+  private barrierCount = 0;
+  private readonly barrierIds = new Set<number>();
+
+  // Camera state
+  private cameraMode: SceneCameraMode = 'lobby';
+  private localPlayerId: string | null = null;
+  private localYaw = 0;
+  private smoothTarget = new THREE.Vector3(0, CHASE_CAMERA_HEIGHT_OFFSET, 0);
+  private currentLookAt = new THREE.Vector3(0, 0, 0);
+  private lobbyAngle = 0;
+
+  // Death -> top-down spectator camera transition state
+  private deathTimestampMs = 0;
+  private transitionStartPos = new THREE.Vector3();
+  private transitionStartLook = new THREE.Vector3();
+  private transitionStartFov = CHASE_FOV;
+  private transitionStarted = false;
+
+  private animationFrameId: number | null = null;
+  private lastFrameMs = performance.now();
+
+  constructor(private readonly canvas: HTMLCanvasElement) {
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setClearColor(0x040712, 1);
+
+    this.scene = new THREE.Scene();
+    this.scene.fog = new THREE.FogExp2(0x040712, 0.0022);
+
+    this.camera = new THREE.PerspectiveCamera(CHASE_FOV, 1, 0.1, 450);
+    this.camera.position.set(0, 38, 48);
+    this.camera.lookAt(0, 0, 0);
+
+    this.buildArena();
+
+    // Pre-allocate InstancedMesh for thin glowing trail barrier panels
+    // (aligned along the cycle's travel direction: length 0.45 along +X, height 0.45 along +Y, width 0.09 along Z)
+    const barrierGeo = new THREE.BoxGeometry(0.45, 0.45, 0.09);
+    barrierGeo.translate(0, 0.23, 0);
+    const barrierMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: 0xffffff,
+      emissiveIntensity: 0.95,
+      roughness: 0.2,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.9,
+    });
+    this.barrierMesh = new THREE.InstancedMesh(barrierGeo, barrierMat, MAX_BARRIERS);
+    this.barrierMesh.count = 0;
+    this.barrierMesh.frustumCulled = false;
+    this.scene.add(this.barrierMesh);
+
+    this.resizeObserver = new ResizeObserver(() => this.resize());
+    this.resizeObserver.observe(canvas);
+    this.resize();
+    this.startLoop();
+  }
+
+  setLocalPlayer(playerId: string | null): void {
+    this.localPlayerId = playerId;
+  }
+
+  setPlayerColors(colors: Record<string, string>): void {
+    this.playerColors.clear();
+    for (const [id, hex] of Object.entries(colors)) {
+      this.playerColors.set(id, hex);
+      const existing = this.cycles.get(id);
+      if (existing) {
+        existing.color.set(hex);
+      }
+    }
+  }
+
+  setLocalYaw(yaw: number): void {
+    this.localYaw = normalizeAngle(yaw);
+  }
+
+  enterLobbyView(): void {
+    this.cameraMode = 'lobby';
+    this.clearRoundObjects();
+  }
+
+  resetRound(cycles: CycleState[], barriers: BarrierPoint[], localIsAlive: boolean): void {
+    this.clearRoundObjects();
+
+    for (const state of cycles) {
+      this.upsertCycle(state, true);
+    }
+    this.addBarriers(barriers);
+
+    const localCycle = this.localPlayerId ? this.cycles.get(this.localPlayerId) : null;
+    if (localIsAlive && localCycle && localCycle.alive) {
+      this.localYaw = localCycle.heading;
+      this.cameraMode = 'chase';
+      this.smoothTarget.set(localCycle.x, CHASE_CAMERA_HEIGHT_OFFSET, localCycle.z);
+      this.snapChaseCamera(localCycle.x, localCycle.z, this.localYaw);
+    } else {
+      this.cameraMode = 'spectate';
+      this.snapSpectateCamera();
+    }
+  }
+
+  applyGameState(cycles: CycleState[]): void {
+    for (const state of cycles) {
+      const existing = this.cycles.get(state.playerId);
+      const wasAlive = existing?.alive ?? true;
+      this.upsertCycle(state, false);
+
+      if (wasAlive && !state.alive) {
+        const hex = this.playerColors.get(state.playerId) ?? '#00f0ff';
+        this.spawnExplosion(state.x, state.z, hex);
+
+        if (state.playerId === this.localPlayerId && this.cameraMode === 'chase') {
+          this.triggerDeathToSpectate();
+        }
+      }
+    }
+  }
+
+  addBarriers(barriers: BarrierPoint[]): void {
+    let added = false;
+    for (const b of barriers) {
+      if (this.barrierCount >= MAX_BARRIERS) break;
+      if (this.barrierIds.has(b.id)) continue;
+      this.barrierIds.add(b.id);
+
+      const idx = this.barrierCount++;
+      this.barrierDummy.position.set(b.x, 0, b.z);
+      this.barrierDummy.rotation.set(0, -b.angle, 0);
+      this.barrierDummy.scale.set(1, 1, 1);
+      this.barrierDummy.updateMatrix();
+      this.barrierMesh.setMatrixAt(idx, this.barrierDummy.matrix);
+
+      const hex = this.playerColors.get(b.ownerId) ?? '#00f0ff';
+      this.barrierColorTmp.set(hex);
+      this.barrierMesh.setColorAt(idx, this.barrierColorTmp);
+      added = true;
+    }
+
+    if (added) {
+      this.barrierMesh.count = this.barrierCount;
+      this.barrierMesh.instanceMatrix.needsUpdate = true;
+      if (this.barrierMesh.instanceColor) {
+        this.barrierMesh.instanceColor.needsUpdate = true;
+      }
+    }
+  }
+
+  triggerDeathToSpectate(): void {
+    if (this.cameraMode === 'spectate' || this.cameraMode === 'spectate_transition') return;
+    this.cameraMode = 'spectate_transition';
+    this.deathTimestampMs = performance.now();
+    this.transitionStarted = false;
+  }
+
+  dispose(): void {
+    if (this.animationFrameId !== null) {
+      cancelAnimationFrame(this.animationFrameId);
+      this.animationFrameId = null;
+    }
+    this.clearRoundObjects();
+    this.resizeObserver.disconnect();
+    this.renderer.dispose();
+  }
+
+  private clearRoundObjects(): void {
+    for (const c of this.cycles.values()) {
+      this.scene.remove(c.group);
+    }
+    this.cycles.clear();
+
+    for (const p of this.explosions) {
+      this.scene.remove(p.mesh);
+    }
+    this.explosions.length = 0;
+
+    this.barrierCount = 0;
+    this.barrierIds.clear();
+    this.barrierMesh.count = 0;
+    this.barrierMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  private upsertCycle(state: CycleState, immediate: boolean): void {
+    let visual = this.cycles.get(state.playerId);
+    if (!visual) {
+      visual = this.createCycleMesh(state.playerId, this.playerColors.get(state.playerId) ?? '#00f0ff');
+      visual.x = state.x;
+      visual.z = state.z;
+      visual.heading = state.heading;
+      this.cycles.set(state.playerId, visual);
+      this.scene.add(visual.group);
+    }
+
+    visual.targetX = state.x;
+    visual.targetZ = state.z;
+    visual.targetHeading = state.heading;
+    visual.alive = state.alive;
+    visual.boosting = state.boosting;
+
+    if (immediate) {
+      visual.x = state.x;
+      visual.z = state.z;
+      visual.heading = state.heading;
+    }
+
+    visual.group.visible = state.alive;
+    if (immediate) {
+      visual.group.position.set(visual.x, 0.3, visual.z);
+      visual.group.rotation.y = -visual.heading;
+    }
+  }
+
+  private createCycleMesh(playerId: string, hexColor: string): VisualCycle {
+    const group = new THREE.Group();
+    const color = new THREE.Color(hexColor);
+    const bodyMaterials: THREE.MeshStandardMaterial[] = [];
+
+    // Main aerodynamic dark chassis (nose points along +X)
+    const hullMat = new THREE.MeshStandardMaterial({
+      color: 0x101828,
+      emissive: color,
+      emissiveIntensity: 0.22,
+      roughness: 0.3,
+      metalness: 0.7,
+    });
+    bodyMaterials.push(hullMat);
+
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.24, 0.42), hullMat);
+    group.add(hull);
+
+    // Tapered glowing nose cone (+X)
+    const glowMat = new THREE.MeshStandardMaterial({
+      color,
+      emissive: color,
+      emissiveIntensity: 1.15,
+      roughness: 0.2,
+      metalness: 0.1,
+    });
+    bodyMaterials.push(glowMat);
+
+    const noseGeo = new THREE.ConeGeometry(0.22, 0.42, 4);
+    noseGeo.rotateZ(-Math.PI / 2);
+    noseGeo.rotateX(Math.PI / 4);
+    const nose = new THREE.Mesh(noseGeo, glowMat);
+    nose.position.set(0.56, 0, 0);
+    group.add(nose);
+
+    // Neon side wing blades
+    const wingGeo = new THREE.BoxGeometry(0.66, 0.08, 0.62);
+    const wings = new THREE.Mesh(wingGeo, glowMat);
+    wings.position.set(-0.06, -0.02, 0);
+    group.add(wings);
+
+    // Canopy ridge
+    const canopy = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.16, 0.22), glowMat);
+    canopy.position.set(0.08, 0.14, 0);
+    group.add(canopy);
+
+    // Rear thruster flame (-X)
+    const flameGeo = new THREE.ConeGeometry(0.14, 0.55, 6);
+    flameGeo.rotateZ(Math.PI / 2);
+    const flameMat = new THREE.MeshBasicMaterial({
+      color: 0x70f4ff,
+      transparent: true,
+      opacity: 0.85,
+    });
+    const flameMesh = new THREE.Mesh(flameGeo, flameMat);
+    flameMesh.position.set(-0.62, 0, 0);
+    group.add(flameMesh);
+
+    return {
+      playerId,
+      group,
+      bodyMaterials,
+      flameMesh,
+      color,
+      x: 0,
+      z: 0,
+      heading: 0,
+      targetX: 0,
+      targetZ: 0,
+      targetHeading: 0,
+      alive: true,
+      boosting: false,
+    };
+  }
+
+  private spawnExplosion(x: number, z: number, hexColor: string): void {
+    const color = new THREE.Color(hexColor);
+    const geo = new THREE.OctahedronGeometry(0.16, 0);
+
+    for (let i = 0; i < 20; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: i % 3 === 0 ? 0xffffff : color,
+        transparent: true,
+        opacity: 1,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(x, 0.35, z);
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 2.5 + Math.random() * 8;
+      this.scene.add(mesh);
+      this.explosions.push({
+        mesh,
+        vx: Math.cos(angle) * speed,
+        vy: 1.5 + Math.random() * 5.5,
+        vz: Math.sin(angle) * speed,
+        life: 0,
+        maxLife: 0.45 + Math.random() * 0.4,
+      });
+    }
+  }
+
+  private buildArena(): void {
+    const ambient = new THREE.AmbientLight(0x88b8ee, 0.9);
+    this.scene.add(ambient);
+
+    const keyLight = new THREE.DirectionalLight(0xaadfff, 1.15);
+    keyLight.position.set(28, 65, 22);
+    this.scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(0x0088ff, 0.55);
+    rimLight.position.set(-30, 40, -25);
+    this.scene.add(rimLight);
+
+    // Arena floor (72 x 72)
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(ARENA_VISUAL_SIZE, ARENA_VISUAL_SIZE),
+      new THREE.MeshStandardMaterial({
+        color: 0x060c1c,
+        roughness: 0.82,
+        metalness: 0.25,
+      }),
+    );
+    floor.rotation.x = -Math.PI / 2;
+    this.scene.add(floor);
+
+    // 18x18 floor tile grid (4x4 units per tile across 72x72 arena)
+    const divisions = ARENA_VISUAL_SIZE / ARENA_FLOOR_TILE_SIZE;
+    const majorGrid = new THREE.GridHelper(ARENA_VISUAL_SIZE, divisions, 0x00d9ff, 0x12325f);
+    majorGrid.position.y = 0.02;
+    this.scene.add(majorGrid);
+
+    // Finer sub-grid for better speed perception in 3rd-person chase camera
+    const subGrid = new THREE.GridHelper(ARENA_VISUAL_SIZE, divisions * 2, 0x0d274b, 0x0a1c38);
+    subGrid.position.y = 0.01;
+    this.scene.add(subGrid);
+
+    // Glowing perimeter walls at ±36
+    const wallHeight = 2.6;
+    const wallThickness = 0.5;
+    const wallMat = new THREE.MeshStandardMaterial({
+      color: 0x00d4ff,
+      emissive: 0x0077cc,
+      emissiveIntensity: 0.95,
+      roughness: 0.25,
+      transparent: true,
+      opacity: 0.85,
+    });
+
+    const horizGeo = new THREE.BoxGeometry(ARENA_VISUAL_SIZE + wallThickness, wallHeight, wallThickness);
+    const vertGeo = new THREE.BoxGeometry(wallThickness, wallHeight, ARENA_VISUAL_SIZE + wallThickness);
+
+    const north = new THREE.Mesh(horizGeo, wallMat);
+    north.position.set(0, wallHeight / 2, -ARENA_VISUAL_HALF);
+
+    const south = new THREE.Mesh(horizGeo, wallMat);
+    south.position.set(0, wallHeight / 2, ARENA_VISUAL_HALF);
+
+    const east = new THREE.Mesh(vertGeo, wallMat);
+    east.position.set(ARENA_VISUAL_HALF, wallHeight / 2, 0);
+
+    const west = new THREE.Mesh(vertGeo, wallMat);
+    west.position.set(-ARENA_VISUAL_HALF, wallHeight / 2, 0);
+
+    this.scene.add(north, south, east, west);
+
+    // Subtle red-orange death boundary line at ±35.75
+    const borderPoints = [
+      new THREE.Vector3(-ARENA_PLAYABLE_HALF, 0.04, -ARENA_PLAYABLE_HALF),
+      new THREE.Vector3(ARENA_PLAYABLE_HALF, 0.04, -ARENA_PLAYABLE_HALF),
+      new THREE.Vector3(ARENA_PLAYABLE_HALF, 0.04, ARENA_PLAYABLE_HALF),
+      new THREE.Vector3(-ARENA_PLAYABLE_HALF, 0.04, ARENA_PLAYABLE_HALF),
+      new THREE.Vector3(-ARENA_PLAYABLE_HALF, 0.04, -ARENA_PLAYABLE_HALF),
+    ];
+    const borderLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(borderPoints),
+      new THREE.LineBasicMaterial({ color: 0xff3b5c }),
+    );
+    this.scene.add(borderLine);
+  }
+
+  private snapChaseCamera(x: number, z: number, yaw: number): void {
+    const camX = x - Math.cos(yaw) * CHASE_HORIZ_DIST;
+    const camY = CHASE_CAMERA_HEIGHT_OFFSET + CHASE_VERT_HEIGHT;
+    const camZ = z - Math.sin(yaw) * CHASE_HORIZ_DIST;
+
+    this.camera.fov = CHASE_FOV;
+    this.camera.updateProjectionMatrix();
+    this.camera.position.set(camX, camY, camZ);
+    this.currentLookAt.set(x + Math.cos(yaw) * 2.0, CHASE_CAMERA_HEIGHT_OFFSET, z + Math.sin(yaw) * 2.0);
+    this.camera.lookAt(this.currentLookAt);
+  }
+
+  private snapSpectateCamera(): void {
+    this.camera.fov = SPECTATE_CAMERA_FOV_DEG;
+    this.camera.updateProjectionMatrix();
+    this.camera.position.set(0, SPECTATE_HEIGHT, 0.01);
+    this.currentLookAt.set(0, 0, 0);
+    this.camera.lookAt(this.currentLookAt);
+  }
+
+  private updateCycles(dt: number): void {
+    const posBlend = 1 - Math.exp(-dt * 28);
+    const angleBlend = 1 - Math.exp(-dt * 30);
+
+    for (const c of this.cycles.values()) {
+      if (!c.alive) continue;
+
+      c.x += (c.targetX - c.x) * posBlend;
+      c.z += (c.targetZ - c.z) * posBlend;
+      const dHeading = shortestAngleDelta(c.heading, c.targetHeading);
+      c.heading = normalizeAngle(c.heading + dHeading * angleBlend);
+
+      c.group.position.set(c.x, 0.3, c.z);
+      c.group.rotation.y = -c.heading;
+      // Subtle banking roll proportional to turning rate
+      c.group.rotation.x = THREE.MathUtils.clamp(-dHeading * 1.4, -0.35, 0.35);
+
+      // Boost visual flare and thruster elongation
+      const glowMat = c.bodyMaterials[1]!;
+      if (c.boosting) {
+        glowMat.emissive.lerp(BOOST_TINT_COLOR, 0.35);
+        glowMat.emissiveIntensity = 2.2;
+        c.flameMesh.scale.set(1.5, 2.2, 1.5);
+        c.flameMesh.position.x = -0.82;
+      } else {
+        glowMat.emissive.lerp(c.color, 0.2);
+        glowMat.emissiveIntensity = 1.15;
+        c.flameMesh.scale.set(1, 1, 1);
+        c.flameMesh.position.x = -0.62;
+      }
+    }
+  }
+
+  private updateExplosions(dt: number): void {
+    for (let i = this.explosions.length - 1; i >= 0; i--) {
+      const p = this.explosions[i]!;
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        this.scene.remove(p.mesh);
+        (p.mesh.material as THREE.Material).dispose();
+        this.explosions.splice(i, 1);
+        continue;
+      }
+
+      p.vy -= 12 * dt;
+      p.mesh.position.x += p.vx * dt;
+      p.mesh.position.y = Math.max(0.05, p.mesh.position.y + p.vy * dt);
+      p.mesh.position.z += p.vz * dt;
+      p.mesh.rotation.x += 8 * dt;
+      p.mesh.rotation.y += 6 * dt;
+
+      const t = 1 - p.life / p.maxLife;
+      p.mesh.scale.setScalar(t);
+      (p.mesh.material as THREE.MeshBasicMaterial).opacity = t;
+    }
+  }
+
+  private updateCamera(dt: number, nowMs: number): void {
+    if (this.cameraMode === 'lobby') {
+      this.lobbyAngle += dt * 0.14;
+      const dist = 54;
+      this.camera.position.set(Math.cos(this.lobbyAngle) * dist, 34, Math.sin(this.lobbyAngle) * dist);
+      if (Math.abs(this.camera.fov - CHASE_FOV) > 0.05) {
+        this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, CHASE_FOV, 0.1);
+        this.camera.updateProjectionMatrix();
+      }
+      this.currentLookAt.set(0, 0, 0);
+      this.camera.lookAt(this.currentLookAt);
+      return;
+    }
+
+    if (this.cameraMode === 'chase') {
+      const local = this.localPlayerId ? this.cycles.get(this.localPlayerId) : null;
+      if (!local) return;
+
+      // Smooth damping on chase target position while yaw responds instantaneously to mouse
+      const smoothFactor = 1 - Math.exp(-dt / CHASE_CAMERA_SMOOTH_SEC);
+      this.smoothTarget.x += (local.x - this.smoothTarget.x) * smoothFactor;
+      this.smoothTarget.y = CHASE_CAMERA_HEIGHT_OFFSET;
+      this.smoothTarget.z += (local.z - this.smoothTarget.z) * smoothFactor;
+
+      const yaw = this.localYaw;
+      const desiredFov = local.boosting ? CHASE_FOV + 6 : CHASE_FOV;
+      if (Math.abs(this.camera.fov - desiredFov) > 0.05) {
+        this.camera.fov += (desiredFov - this.camera.fov) * (1 - Math.exp(-dt * 8));
+        this.camera.updateProjectionMatrix();
+      }
+
+      const camX = this.smoothTarget.x - Math.cos(yaw) * CHASE_HORIZ_DIST;
+      const camY = CHASE_CAMERA_HEIGHT_OFFSET + CHASE_VERT_HEIGHT;
+      const camZ = this.smoothTarget.z - Math.sin(yaw) * CHASE_HORIZ_DIST;
+      this.camera.position.set(camX, camY, camZ);
+
+      this.currentLookAt.set(
+        this.smoothTarget.x + Math.cos(yaw) * 2.0,
+        CHASE_CAMERA_HEIGHT_OFFSET,
+        this.smoothTarget.z + Math.sin(yaw) * 2.0,
+      );
+      this.camera.lookAt(this.currentLookAt);
+      return;
+    }
+
+    if (this.cameraMode === 'spectate_transition') {
+      const elapsed = nowMs - this.deathTimestampMs;
+      if (elapsed < SPECTATE_DELAY_MS) {
+        // Hold briefly after explosion before zooming out to top-down view
+        return;
+      }
+
+      if (!this.transitionStarted) {
+        this.transitionStarted = true;
+        this.transitionStartPos.copy(this.camera.position);
+        this.transitionStartLook.copy(this.currentLookAt);
+        this.transitionStartFov = this.camera.fov;
+      }
+
+      const rawT = Math.min((elapsed - SPECTATE_DELAY_MS) / SPECTATE_TRANSITION_MS, 1);
+      // Smooth cubic ease-in-out
+      const t = rawT < 0.5 ? 4 * rawT * rawT * rawT : 1 - Math.pow(-2 * rawT + 2, 3) / 2;
+
+      const destPos = new THREE.Vector3(0, SPECTATE_HEIGHT, 0.01);
+      const destLook = new THREE.Vector3(0, 0, 0);
+
+      this.camera.position.lerpVectors(this.transitionStartPos, destPos, t);
+      this.currentLookAt.lerpVectors(this.transitionStartLook, destLook, t);
+      this.camera.fov = THREE.MathUtils.lerp(this.transitionStartFov, SPECTATE_CAMERA_FOV_DEG, t);
+      this.camera.updateProjectionMatrix();
+      this.camera.lookAt(this.currentLookAt);
+
+      if (rawT >= 1) {
+        this.cameraMode = 'spectate';
+      }
+      return;
+    }
+
+    // Pure top-down spectator overview
+    this.snapSpectateCamera();
+  }
+
+  private resize(): void {
+    const width = this.canvas.clientWidth || window.innerWidth;
+    const height = this.canvas.clientHeight || window.innerHeight;
+    this.renderer.setSize(width, height, false);
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+  }
+
+  private startLoop(): void {
+    const render = (nowMs: number) => {
+      this.animationFrameId = requestAnimationFrame(render);
+      const dt = Math.min((nowMs - this.lastFrameMs) / 1000, 0.05);
+      this.lastFrameMs = nowMs;
+
+      this.updateCycles(dt);
+      this.updateExplosions(dt);
+      this.updateCamera(dt, nowMs);
+      this.renderer.render(this.scene, this.camera);
+    };
+    this.animationFrameId = requestAnimationFrame(render);
+  }
+}
