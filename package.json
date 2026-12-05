@@ -1,0 +1,19 @@
+{
+  "name": "zoomers",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Real-time multiplayer 3D neon cycle arena web game",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run build --workspace=@zoomers/shared && concurrently -n shared,server,client -c cyan,green,magenta \"npm run dev --workspace=@zoomers/shared\" \"npm run dev --workspace=@zoomers/server\" \"npm run dev --workspace=@zoomers/client\"",
+    "build": "npm run build --workspace=@zoomers/shared && npm run build --workspace=@zoomers/server && npm run build --workspace=@zoomers/client",
+    "typecheck": "npm run build --workspace=@zoomers/shared && npm run typecheck --workspace=@zoomers/server && npm run typecheck --workspace=@zoomers/client"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0",
+    "typescript": "^5.7.0"
+  }
+}
