@@ -6,13 +6,14 @@ export default defineConfig({
   server: {
     host: true,
     port: 5173,
+    allowedHosts: ['.trycloudflare.com'],
     proxy: {
       '/ws': {
-        target: 'ws://localhost:3001',
+        target: 'ws://127.0.0.1:3001',
         ws: true,
       },
       '/health': {
-        target: 'http://localhost:3001',
+        target: 'http://127.0.0.1:3001',
       },
     },
   },
