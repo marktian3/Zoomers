@@ -52,6 +52,9 @@ wss.on('connection', (socket) => {
       case 'return_to_lobby':
         roomManager.returnToLobby(socket);
         break;
+      case 'leave_room':
+        roomManager.leaveRoom(socket);
+        break;
       case 'player_input':
         roomManager.handlePlayerInput(socket, message.targetYaw, message.boostPressed);
         break;

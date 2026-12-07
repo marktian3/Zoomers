@@ -218,6 +218,11 @@ export class RoomManager {
     }
   }
 
+  leaveRoom(socket: WebSocket): void {
+    this.leaveCurrentRoom(socket);
+    this.send(socket, { type: 'room_left' });
+  }
+
   leaveCurrentRoom(socket: WebSocket): void {
     const membership = this.socketMembership.get(socket);
     if (!membership) return;

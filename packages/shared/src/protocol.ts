@@ -62,12 +62,14 @@ export type ClientMessage =
   | { type: 'set_ready'; ready: boolean }
   | { type: 'start_game' }
   | { type: 'return_to_lobby' }
+  | { type: 'leave_room' }
   | { type: 'player_input'; targetYaw: number; boostPressed: boolean }
   | { type: 'ping'; clientTime: number };
 
 export type ServerMessage =
   | { type: 'room_joined'; playerId: string; room: RoomStateSnapshot }
   | { type: 'room_updated'; room: RoomStateSnapshot }
+  | { type: 'room_left' }
   | {
       type: 'round_started';
       round: number;

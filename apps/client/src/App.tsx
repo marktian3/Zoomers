@@ -141,6 +141,23 @@ export function App() {
     [resetSteerControl],
   );
 
+  const resetClientRoomState = useCallback(() => {
+    playerIdRef.current = null;
+    roomPhaseRef.current = 'lobby';
+    localAliveRef.current = false;
+    if (document.pointerLockElement) {
+      document.exitPointerLock?.();
+    }
+    resetSteerControl();
+    setPlayerId(null);
+    setRoom(null);
+    setRoundBanner(null);
+    setCountdown(null);
+    setKillFeed([]);
+    sceneRef.current?.setLocalPlayer(null);
+    sceneRef.current?.enterLobbyView();
+  }, [resetSteerControl]);
+
   const sendMessage = useCallback((message: ClientMessage) => {
     const ws = socketRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -324,6 +341,9 @@ export function App() {
           window.clearInterval(pingInterval);
           pingInterval = null;
         }
+        if (playerIdRef.current !== null) {
+          resetClientRoomState();
+        }
         setConnectionState('disconnected');
         scheduleReconnect();
       });
@@ -342,6 +362,11 @@ export function App() {
           }
           case 'room_updated': {
             setRoom(message.room);
+            break;
+          }
+          case 'room_left': {
+            resetClientRoomState();
+            setErrorMessage(null);
             break;
           }
           case 'round_started': {
@@ -385,6 +410,7 @@ export function App() {
             setKillFeed((prev) => [...prev.slice(-3), { id, message: ev.message }]);
             if (ev.victimId === playerIdRef.current) {
               localAliveRef.current = false;
+              releaseLock();
               resetSteerControl();
               if (touchEnabledRef.current) {
                 navigator.vibrate?.([35, 25, 45]);
@@ -437,7 +463,7 @@ export function App() {
       }
       socketRef.current = null;
     };
-  }, [updateTurboHud, resetSteerControl]);
+  }, [updateTurboHud, releaseLock, resetSteerControl, resetClientRoomState]);
 
   // Pointer lock, mouse steering, left-click boost, keyboard, and 60Hz input sender
   useEffect(() => {
@@ -808,24 +834,33 @@ export function App() {
                     </div>
                   )}
 
-                  {currentPlayer?.isHost ? (
-                    <button type="button" className="btn-primary" onClick={handleStartMatch}>
-                      {room.players.length === 1 ? 'Start Solo Test Drive' : 'Start Match'}
-                    </button>
-                  ) : (
+                  <div className="lobby-actions">
+                    {currentPlayer?.isHost ? (
+                      <button type="button" className="btn-primary" onClick={handleStartMatch}>
+                        {room.players.length === 1 ? 'Start Solo Test Drive' : 'Start Match'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        onClick={() =>
+                          sendMessage({
+                            type: 'set_ready',
+                            ready: !(currentPlayer?.isReady ?? false),
+                          })
+                        }
+                      >
+                        {currentPlayer?.isReady ? 'Cancel Ready' : 'Ready Up'}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="btn-primary"
-                      onClick={() =>
-                        sendMessage({
-                          type: 'set_ready',
-                          ready: !(currentPlayer?.isReady ?? false),
-                        })
-                      }
+                      className="btn-secondary btn-leave"
+                      onClick={() => sendMessage({ type: 'leave_room' })}
                     >
-                      {currentPlayer?.isReady ? 'Cancel Ready' : 'Ready Up'}
+                      Leave Room
                     </button>
-                  )}
+                  </div>
                 </>
               )}
             </div>
@@ -886,6 +921,30 @@ export function App() {
                 </li>
               ))}
             </ul>
+            {room.phase !== 'match_over' && (
+              <div
+                className="scoreboard-actions"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                {currentPlayer?.isHost ? (
+                  <button
+                    type="button"
+                    className="hud-exit-btn"
+                    onClick={() => sendMessage({ type: 'return_to_lobby' })}
+                  >
+                    {room.players.length === 1 ? '← End Solo' : '← Lobby'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="hud-exit-btn"
+                    onClick={() => sendMessage({ type: 'leave_room' })}
+                  >
+                    ← Leave
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Top-left Kill Feed */}
@@ -916,6 +975,16 @@ export function App() {
             <div className="center-banner">
               <div className="center-banner-title">{roundBanner}</div>
               <div className="center-banner-sub">Next round starting shortly...</div>
+              {currentPlayer?.isHost && room.players.length === 1 && (
+                <button
+                  type="button"
+                  className="btn-secondary banner-action-btn"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => sendMessage({ type: 'return_to_lobby' })}
+                >
+                  Back to Lobby
+                </button>
+              )}
             </div>
           )}
 

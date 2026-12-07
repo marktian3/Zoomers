@@ -165,6 +165,19 @@ button:disabled {
   color: #bfefff;
 }
 
+.lobby-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.btn-leave {
+  width: 100%;
+  background: rgba(255, 59, 92, 0.12);
+  border-color: rgba(255, 59, 92, 0.42);
+  color: #ffc2cf;
+}
+
 .divider {
   margin: 18px 0;
   text-align: center;
@@ -359,6 +372,34 @@ button:disabled {
 .score-value {
   font-weight: 800;
   color: #eef6ff;
+}
+
+.scoreboard-actions {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(130, 175, 230, 0.18);
+  pointer-events: auto;
+}
+
+.hud-exit-btn {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(255, 59, 92, 0.15);
+  border: 1px solid rgba(255, 59, 92, 0.45);
+  color: #ffc9d4;
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  touch-action: manipulation;
+}
+
+.banner-action-btn {
+  margin-top: 12px;
+  padding: 8px 18px;
+  font-size: 0.85rem;
+  pointer-events: auto;
+  touch-action: manipulation;
 }
 
 .kill-feed {
