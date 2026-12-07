@@ -16,7 +16,7 @@ npm install
 npm run dev
 ```
 
-- Client dev server: `http://localhost:5173`
+- Client dev server: `http://localhost:5273`
 - Server HTTP / WebSocket: `http://localhost:3001` (`ws://localhost:3001/ws`)
 
 ## Scripts

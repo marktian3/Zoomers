@@ -5,7 +5,8 @@ export default defineConfig({
   plugins: [react()],
   server: {
     host: true,
-    port: 5173,
+    port: 5273,
+    strictPort: true,
     allowedHosts: ['.trycloudflare.com'],
     proxy: {
       '/ws': {
