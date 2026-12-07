@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   ROOM_CODE_LENGTH,
   TURBO_COOLDOWN_GAME_SEC,
+  TURBO_INITIAL_COOLDOWN_GAME_SEC,
   WINS_TO_VICTORY,
   normalizeAngle,
   type ClientMessage,
@@ -12,14 +19,43 @@ import {
 import { ArenaScene } from './engine/ArenaScene';
 
 type ConnectionState = 'connecting' | 'connected' | 'disconnected';
+export type MobileControlMode = 'joystick' | 'swipe';
 
 interface FeedItem {
   id: number;
   message: string;
 }
 
+interface ActiveSteerPointer {
+  id: number;
+  startX: number;
+  lastX: number;
+}
+
 const MOUSE_SENSITIVITY = 0.0032; // rad per pixel of mouse movement
 const KEYBOARD_TURN_SPEED = 4.6; // rad per second fallback for A/D or Arrow keys
+const JOYSTICK_MAX_OFFSET_PX = 52; // horizontal thumb travel from center for 100% turn rate
+const JOYSTICK_DEADZONE = 0.06;
+const JOYSTICK_MAX_TURN_SPEED = 6.2; // rad per second at full stick deflection
+const TOUCH_SWIPE_SENSITIVITY = 0.018; // rad per pixel of horizontal thumb swipe
+const BOOST_RING_RADIUS = 38;
+const BOOST_RING_CIRCUMFERENCE = 2 * Math.PI * BOOST_RING_RADIUS;
+const MOBILE_MODE_STORAGE_KEY = 'zoomers.mobileControlMode';
+
+function detectCoarsePointer(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+}
+
+function readSavedMobileMode(): MobileControlMode {
+  try {
+    const saved = window.localStorage.getItem(MOBILE_MODE_STORAGE_KEY);
+    if (saved === 'swipe' || saved === 'joystick') return saved;
+  } catch {
+    // Ignore storage access errors in restricted/private browsing contexts
+  }
+  return 'joystick';
+}
 
 function getWsUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -34,6 +70,15 @@ export function App() {
   // Direct DOM refs for 60Hz HUD updates without triggering React re-renders
   const turboFillRef = useRef<HTMLDivElement | null>(null);
   const turboTextRef = useRef<HTMLSpanElement | null>(null);
+  const boostBtnRef = useRef<HTMLButtonElement | null>(null);
+  const boostRingRef = useRef<SVGCircleElement | null>(null);
+  const boostBtnLabelRef = useRef<HTMLSpanElement | null>(null);
+  const boostBtnSubRef = useRef<HTMLSpanElement | null>(null);
+
+  // Direct DOM refs for 60–120Hz touch steering visuals without React re-renders
+  const steerZoneRef = useRef<HTMLDivElement | null>(null);
+  const steerWidgetRef = useRef<HTMLDivElement | null>(null);
+  const steerKnobRef = useRef<HTMLDivElement | null>(null);
 
   // Live gameplay refs accessed by input/RAF handlers
   const playerIdRef = useRef<string | null>(null);
@@ -42,6 +87,12 @@ export function App() {
   const localYawRef = useRef<number>(0);
   const pendingBoostRef = useRef<boolean>(false);
   const keysHeldRef = useRef<{ left: boolean; right: boolean }>({ left: false, right: false });
+  const joystickAxisRef = useRef<number>(0);
+  const activeSteerPointerRef = useRef<ActiveSteerPointer | null>(null);
+  const lastBoostStateRef = useRef<{ cooldown: number; boosting: boolean }>({
+    cooldown: TURBO_INITIAL_COOLDOWN_GAME_SEC,
+    boosting: false,
+  });
   const feedSeqRef = useRef<number>(1);
 
   const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
@@ -54,6 +105,41 @@ export function App() {
   const [roundBanner, setRoundBanner] = useState<string | null>(null);
   const [killFeed, setKillFeed] = useState<FeedItem[]>([]);
   const [pointerLocked, setPointerLocked] = useState(false);
+  const [touchEnabled, setTouchEnabled] = useState<boolean>(() => detectCoarsePointer());
+  const [mobileMode, setMobileMode] = useState<MobileControlMode>(() => readSavedMobileMode());
+
+  const touchEnabledRef = useRef<boolean>(touchEnabled);
+  const mobileModeRef = useRef<MobileControlMode>(mobileMode);
+  touchEnabledRef.current = touchEnabled;
+  mobileModeRef.current = mobileMode;
+
+  const resetSteerControl = useCallback(() => {
+    activeSteerPointerRef.current = null;
+    joystickAxisRef.current = 0;
+    if (steerWidgetRef.current) {
+      steerWidgetRef.current.dataset.active = 'false';
+      steerWidgetRef.current.style.left = '';
+      steerWidgetRef.current.style.top = '';
+      steerWidgetRef.current.style.bottom = '';
+    }
+    if (steerKnobRef.current) {
+      steerKnobRef.current.style.transform = 'translate3d(0px, 0px, 0px)';
+    }
+  }, []);
+
+  const selectMobileMode = useCallback(
+    (mode: MobileControlMode) => {
+      setMobileMode(mode);
+      mobileModeRef.current = mode;
+      resetSteerControl();
+      try {
+        window.localStorage.setItem(MOBILE_MODE_STORAGE_KEY, mode);
+      } catch {
+        // Ignore storage write errors
+      }
+    },
+    [resetSteerControl],
+  );
 
   const sendMessage = useCallback((message: ClientMessage) => {
     const ws = socketRef.current;
@@ -62,24 +148,51 @@ export function App() {
   }, []);
 
   const updateTurboHud = useCallback((boostCooldown: number, boosting: boolean) => {
+    lastBoostStateRef.current = { cooldown: boostCooldown, boosting };
+    const pct = Math.max(0, Math.min(100, (1 - boostCooldown / TURBO_COOLDOWN_GAME_SEC) * 100));
+    const state = boosting ? 'active' : boostCooldown <= 0 ? 'ready' : 'charging';
+
     const fill = turboFillRef.current;
     const label = turboTextRef.current;
-    if (!fill || !label) return;
+    if (fill && label) {
+      fill.style.width = `${pct.toFixed(1)}%`;
+      fill.dataset.state = state;
 
-    const pct = Math.max(0, Math.min(100, (1 - boostCooldown / TURBO_COOLDOWN_GAME_SEC) * 100));
-    fill.style.width = `${pct.toFixed(1)}%`;
-    fill.dataset.state = boosting ? 'active' : boostCooldown <= 0 ? 'ready' : 'charging';
+      if (boosting) {
+        label.textContent = 'TURBO BOOST ACTIVE';
+      } else if (boostCooldown <= 0) {
+        label.textContent = touchEnabledRef.current
+          ? 'TURBO READY — TAP BOOST'
+          : 'TURBO READY — LEFT CLICK / SPACE';
+      } else {
+        label.textContent = `TURBO CHARGING ${Math.round(pct)}%`;
+      }
+    }
 
-    if (boosting) {
-      label.textContent = 'TURBO BOOST ACTIVE';
-    } else if (boostCooldown <= 0) {
-      label.textContent = 'TURBO READY — LEFT CLICK / SPACE';
-    } else {
-      label.textContent = `TURBO CHARGING ${Math.round(pct)}%`;
+    const boostBtn = boostBtnRef.current;
+    const boostRing = boostRingRef.current;
+    const boostLabel = boostBtnLabelRef.current;
+    const boostSub = boostBtnSubRef.current;
+    if (boostBtn && boostRing && boostLabel && boostSub) {
+      boostBtn.dataset.state = state;
+      const offset = BOOST_RING_CIRCUMFERENCE * (1 - pct / 100);
+      boostRing.style.strokeDashoffset = `${offset.toFixed(2)}`;
+
+      if (boosting) {
+        boostLabel.textContent = 'TURBO';
+        boostSub.textContent = 'ACTIVE';
+      } else if (boostCooldown <= 0) {
+        boostLabel.textContent = 'BOOST';
+        boostSub.textContent = 'READY';
+      } else {
+        boostLabel.textContent = `${Math.round(pct)}%`;
+        boostSub.textContent = 'CHARGE';
+      }
     }
   }, []);
 
   const requestLock = useCallback(() => {
+    if (touchEnabledRef.current) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     if (document.pointerLockElement !== canvas) {
@@ -92,6 +205,27 @@ export function App() {
       document.exitPointerLock?.();
     }
   }, []);
+
+  // Auto-enable touch controls on coarse-pointer changes or first real touch contact
+  useEffect(() => {
+    const media = window.matchMedia?.('(pointer: coarse)');
+    const onMediaChange = (ev: MediaQueryListEvent) => {
+      if (ev.matches) setTouchEnabled(true);
+    };
+    const onWindowPointerDown = (ev: PointerEvent) => {
+      if (ev.pointerType === 'touch' && !touchEnabledRef.current) {
+        setTouchEnabled(true);
+        releaseLock();
+      }
+    };
+
+    media?.addEventListener?.('change', onMediaChange);
+    window.addEventListener('pointerdown', onWindowPointerDown, { passive: true });
+    return () => {
+      media?.removeEventListener?.('change', onMediaChange);
+      window.removeEventListener('pointerdown', onWindowPointerDown);
+    };
+  }, [releaseLock]);
 
   // Initialize Three.js ArenaScene
   useEffect(() => {
@@ -117,8 +251,13 @@ export function App() {
     const me = room.players.find((p) => p.id === playerIdRef.current);
     localAliveRef.current = Boolean(me?.isAlive);
 
+    if (!me?.isAlive) {
+      resetSteerControl();
+    }
+
     if (room.phase === 'lobby' || room.phase === 'match_over') {
       releaseLock();
+      resetSteerControl();
       if (room.phase === 'lobby') {
         sceneRef.current.enterLobbyView();
         setRoundBanner(null);
@@ -126,7 +265,7 @@ export function App() {
         setKillFeed([]);
       }
     }
-  }, [room, releaseLock]);
+  }, [room, releaseLock, resetSteerControl]);
 
   // WebSocket lifecycle
   useEffect(() => {
@@ -198,11 +337,16 @@ export function App() {
           setKillFeed((prev) => [...prev.slice(-3), { id, message: ev.message }]);
           if (ev.victimId === playerIdRef.current) {
             localAliveRef.current = false;
+            resetSteerControl();
+            if (touchEnabledRef.current) {
+              navigator.vibrate?.([35, 25, 45]);
+            }
             sceneRef.current?.triggerDeathToSpectate();
           }
           break;
         }
         case 'round_ended': {
+          resetSteerControl();
           if (message.winnerName) {
             setRoundBanner(`${message.winnerName} wins Round ${message.round}!`);
           } else {
@@ -223,9 +367,9 @@ export function App() {
       ws.close();
       socketRef.current = null;
     };
-  }, [updateTurboHud]);
+  }, [updateTurboHud, resetSteerControl]);
 
-  // Pointer lock, mouse steering, left-click boost, and keyboard fallback
+  // Pointer lock, mouse steering, left-click boost, keyboard, and 60Hz input sender
   useEffect(() => {
     const onPointerLockChange = () => {
       setPointerLocked(document.pointerLockElement === canvasRef.current);
@@ -240,6 +384,7 @@ export function App() {
     };
 
     const onMouseDown = (e: MouseEvent) => {
+      if (touchEnabledRef.current) return;
       if (e.button !== 0) return;
       const inPlay = roomPhaseRef.current === 'countdown' || roomPhaseRef.current === 'playing';
       if (!inPlay || !localAliveRef.current) return;
@@ -282,7 +427,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
 
-    // 60Hz input sender + keyboard steering integrator
+    // 60Hz input sender + analog joystick / keyboard steering integrator
     let lastTime = performance.now();
     const intervalId = window.setInterval(() => {
       const now = performance.now();
@@ -294,9 +439,20 @@ export function App() {
         return;
       }
 
-      const turnDir = (keysHeldRef.current.right ? 1 : 0) - (keysHeldRef.current.left ? 1 : 0);
-      if (turnDir !== 0) {
-        localYawRef.current = normalizeAngle(localYawRef.current + turnDir * KEYBOARD_TURN_SPEED * dt);
+      const stickRaw =
+        touchEnabledRef.current && mobileModeRef.current === 'joystick'
+          ? joystickAxisRef.current
+          : 0;
+      const keyTurn = (keysHeldRef.current.right ? 1 : 0) - (keysHeldRef.current.left ? 1 : 0);
+
+      if (stickRaw !== 0) {
+        const curved = Math.sign(stickRaw) * Math.pow(Math.abs(stickRaw), 1.15);
+        localYawRef.current = normalizeAngle(
+          localYawRef.current + curved * JOYSTICK_MAX_TURN_SPEED * dt,
+        );
+        sceneRef.current?.setLocalYaw(localYawRef.current);
+      } else if (keyTurn !== 0) {
+        localYawRef.current = normalizeAngle(localYawRef.current + keyTurn * KEYBOARD_TURN_SPEED * dt);
         sceneRef.current?.setLocalYaw(localYawRef.current);
       }
 
@@ -327,13 +483,105 @@ export function App() {
   const isSpectating =
     inMatch && (room.phase === 'playing' || room.phase === 'round_over') && !currentPlayer?.isAlive;
 
+  // Keep HUD / Boost ring synced when controls mount or switch between desktop & touch
+  useEffect(() => {
+    if (!showTurboBar) {
+      resetSteerControl();
+      return;
+    }
+    updateTurboHud(lastBoostStateRef.current.cooldown, lastBoostStateRef.current.boosting);
+  }, [showTurboBar, touchEnabled, updateTurboHud, resetSteerControl]);
+
+  const handleSteerPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (activeSteerPointerRef.current !== null) return;
+
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unsupported
+    }
+
+    activeSteerPointerRef.current = {
+      id: e.pointerId,
+      startX: e.clientX,
+      lastX: e.clientX,
+    };
+    joystickAxisRef.current = 0;
+
+    const widget = steerWidgetRef.current;
+    const zone = steerZoneRef.current;
+    if (widget && zone) {
+      widget.dataset.active = 'true';
+      if (mobileModeRef.current === 'joystick') {
+        const rect = zone.getBoundingClientRect();
+        const halfW = 78;
+        const halfH = 30;
+        const clampedX = Math.max(halfW + 10, Math.min(rect.width - halfW - 10, e.clientX - rect.left));
+        const clampedY = Math.max(halfH + 10, Math.min(rect.height - halfH - 14, e.clientY - rect.top));
+        widget.style.left = `${(clampedX - halfW).toFixed(1)}px`;
+        widget.style.top = `${(clampedY - halfH).toFixed(1)}px`;
+        widget.style.bottom = 'auto';
+      }
+    }
+    if (steerKnobRef.current) {
+      steerKnobRef.current.style.transform = 'translate3d(0px, 0px, 0px)';
+    }
+  };
+
+  const handleSteerPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const active = activeSteerPointerRef.current;
+    if (!active || active.id !== e.pointerId) return;
+
+    const totalDx = e.clientX - active.startX;
+    const clampedPx = Math.max(-JOYSTICK_MAX_OFFSET_PX, Math.min(JOYSTICK_MAX_OFFSET_PX, totalDx));
+    if (steerKnobRef.current) {
+      steerKnobRef.current.style.transform = `translate3d(${clampedPx.toFixed(1)}px, 0px, 0px)`;
+    }
+
+    if (mobileModeRef.current === 'joystick') {
+      const norm = clampedPx / JOYSTICK_MAX_OFFSET_PX;
+      const abs = Math.abs(norm);
+      joystickAxisRef.current =
+        abs <= JOYSTICK_DEADZONE
+          ? 0
+          : Math.sign(norm) * ((abs - JOYSTICK_DEADZONE) / (1 - JOYSTICK_DEADZONE));
+    } else {
+      const stepDx = e.clientX - active.lastX;
+      active.lastX = e.clientX;
+      if (roomPhaseRef.current === 'playing' && localAliveRef.current && stepDx !== 0) {
+        localYawRef.current = normalizeAngle(localYawRef.current + stepDx * TOUCH_SWIPE_SENSITIVITY);
+        sceneRef.current?.setLocalYaw(localYawRef.current);
+      }
+    }
+  };
+
+  const handleSteerPointerEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (activeSteerPointerRef.current?.id !== e.pointerId) return;
+    resetSteerControl();
+  };
+
+  const handleTouchBoostDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (roomPhaseRef.current !== 'playing' || !localAliveRef.current) return;
+
+    if (lastBoostStateRef.current.cooldown <= 0 && !lastBoostStateRef.current.boosting) {
+      navigator.vibrate?.(25);
+    }
+    pendingBoostRef.current = true;
+  };
+
   const matchWinnerNames =
     room?.winnerIds
       .map((id) => room.players.find((p) => p.id === id)?.name)
       .filter((name): name is string => Boolean(name)) ?? [];
 
   const handleStartMatch = () => {
-    requestLock();
+    if (!touchEnabledRef.current) {
+      requestLock();
+    }
     sendMessage({ type: 'start_game' });
   };
 
@@ -345,6 +593,18 @@ export function App() {
       {(!room || room.phase === 'lobby') && (
         <>
           <div className="status-bar">
+            <button
+              type="button"
+              className={`pill pill-btn ${touchEnabled ? 'is-active' : ''}`}
+              onClick={() => {
+                const next = !touchEnabled;
+                setTouchEnabled(next);
+                if (next) releaseLock();
+                else resetSteerControl();
+              }}
+            >
+              Touch Controls: {touchEnabled ? 'On' : 'Off'}
+            </button>
             <span className="pill">Server: {connectionState}</span>
           </div>
 
@@ -444,10 +704,39 @@ export function App() {
                     ))}
                   </ul>
 
-                  <div className="controls-hint">
-                    <strong>Controls:</strong> Move mouse to steer • Left Click (or Space) for Turbo
-                    Boost
-                  </div>
+                  {touchEnabled ? (
+                    <div className="mobile-mode-card">
+                      <div className="mobile-mode-header">
+                        <span className="label-small">STEERING MODE</span>
+                        <div className="mode-toggle" role="group" aria-label="Mobile steering mode">
+                          <button
+                            type="button"
+                            className={`mode-toggle-btn ${mobileMode === 'joystick' ? 'is-active' : ''}`}
+                            onClick={() => selectMobileMode('joystick')}
+                          >
+                            Joystick
+                          </button>
+                          <button
+                            type="button"
+                            className={`mode-toggle-btn ${mobileMode === 'swipe' ? 'is-active' : ''}`}
+                            onClick={() => selectMobileMode('swipe')}
+                          >
+                            Swipe
+                          </button>
+                        </div>
+                      </div>
+                      <div className="mobile-mode-desc">
+                        {mobileMode === 'joystick'
+                          ? 'Slide left thumb left/right to turn • Tap right BOOST button'
+                          : 'Swipe left thumb horizontally to flick steering • Tap right BOOST button'}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="controls-hint">
+                      <strong>Controls:</strong> Move mouse to steer • Left Click (or Space) for Turbo
+                      Boost
+                    </div>
+                  )}
 
                   {currentPlayer?.isHost ? (
                     <button type="button" className="btn-primary" onClick={handleStartMatch}>
@@ -477,6 +766,29 @@ export function App() {
       {/* Active Gameplay HUD */}
       {inMatch && (
         <>
+          {/* Live Mobile Mode Switcher (Joystick <-> Swipe) */}
+          {touchEnabled && room.phase !== 'match_over' && !isSpectating && (
+            <div
+              className="in-game-mode-switcher"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                className={`mode-toggle-btn ${mobileMode === 'joystick' ? 'is-active' : ''}`}
+                onClick={() => selectMobileMode('joystick')}
+              >
+                Joystick
+              </button>
+              <button
+                type="button"
+                className={`mode-toggle-btn ${mobileMode === 'swipe' ? 'is-active' : ''}`}
+                onClick={() => selectMobileMode('swipe')}
+              >
+                Swipe
+              </button>
+            </div>
+          )}
+
           {/* Top-right Scoreboard */}
           <div className="scoreboard">
             <div className="scoreboard-header">
@@ -508,7 +820,7 @@ export function App() {
 
           {/* Top-left Kill Feed */}
           {killFeed.length > 0 && (
-            <div className="kill-feed">
+            <div className={`kill-feed ${touchEnabled ? 'has-touch-switcher' : ''}`}>
               {killFeed.map((item) => (
                 <div key={item.id} className="kill-feed-item">
                   {item.message}
@@ -584,8 +896,8 @@ export function App() {
             </div>
           )}
 
-          {/* Bottom-center Turbo Boost Bar & Pointer Lock prompt */}
-          {showTurboBar && (
+          {/* Desktop Bottom-center Turbo Boost Bar & Pointer Lock prompt */}
+          {showTurboBar && !touchEnabled && (
             <div className="bottom-hud">
               {!pointerLocked && (
                 <button type="button" className="lock-hint" onClick={requestLock}>
@@ -599,6 +911,69 @@ export function App() {
                 </span>
               </div>
             </div>
+          )}
+
+          {/* Mobile Multi-Touch Controls: Left Steer Zone (Joystick / Swipe) + Right Boost Button */}
+          {showTurboBar && touchEnabled && (
+            <>
+              <div
+                ref={steerZoneRef}
+                className="touch-steer-zone"
+                onPointerDown={handleSteerPointerDown}
+                onPointerMove={handleSteerPointerMove}
+                onPointerUp={handleSteerPointerEnd}
+                onPointerCancel={handleSteerPointerEnd}
+                onLostPointerCapture={handleSteerPointerEnd}
+              >
+                <div
+                  ref={steerWidgetRef}
+                  className="touch-steer-widget"
+                  data-mode={mobileMode}
+                  data-active="false"
+                >
+                  <span className="steer-arrow" aria-hidden="true">
+                    ‹
+                  </span>
+                  <div className="touch-steer-track">
+                    <span className="touch-steer-hint">
+                      {mobileMode === 'joystick' ? 'STEER' : 'SWIPE'}
+                    </span>
+                    <div ref={steerKnobRef} className="touch-steer-knob" />
+                  </div>
+                  <span className="steer-arrow" aria-hidden="true">
+                    ›
+                  </span>
+                </div>
+              </div>
+
+              <button
+                ref={boostBtnRef}
+                type="button"
+                className="touch-boost-btn"
+                data-state="charging"
+                aria-label="Activate Turbo Boost"
+                onPointerDown={handleTouchBoostDown}
+              >
+                <svg className="touch-boost-ring" viewBox="0 0 88 88" aria-hidden="true">
+                  <circle className="touch-boost-ring-bg" cx="44" cy="44" r={BOOST_RING_RADIUS} />
+                  <circle
+                    ref={boostRingRef}
+                    className="touch-boost-ring-fg"
+                    cx="44"
+                    cy="44"
+                    r={BOOST_RING_RADIUS}
+                    strokeDasharray={BOOST_RING_CIRCUMFERENCE}
+                    strokeDashoffset={BOOST_RING_CIRCUMFERENCE * 0.5}
+                  />
+                </svg>
+                <span ref={boostBtnLabelRef} className="touch-boost-label">
+                  50%
+                </span>
+                <span ref={boostBtnSubRef} className="touch-boost-sub">
+                  CHARGE
+                </span>
+              </button>
+            </>
           )}
         </>
       )}

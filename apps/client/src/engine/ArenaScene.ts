@@ -465,12 +465,31 @@ export class ArenaScene {
     this.scene.add(borderLine);
   }
 
+  private getChaseFov(boosting: boolean): number {
+    const baseFov = boosting ? CHASE_FOV + 6 : CHASE_FOV;
+    const aspect = this.camera.aspect || 1;
+    if (aspect >= 1) return baseFov;
+    // Widen vertical FOV on narrow portrait viewports so horizontal peripheral vision stays comfortable
+    const clampedAspect = Math.max(aspect, 0.56);
+    const halfRad = (baseFov * Math.PI) / 360;
+    const widened = (2 * Math.atan(Math.tan(halfRad) / clampedAspect) * 180) / Math.PI;
+    return Math.min(76, widened);
+  }
+
+  private getSpectateFov(): number {
+    const aspect = this.camera.aspect || 1;
+    if (aspect >= 1) return SPECTATE_CAMERA_FOV_DEG;
+    // Preserve full 72x72 horizontal arena visibility when device is held in portrait orientation
+    const halfRad = (SPECTATE_CAMERA_FOV_DEG * Math.PI) / 360;
+    return (2 * Math.atan(Math.tan(halfRad) / Math.max(aspect, 0.35)) * 180) / Math.PI;
+  }
+
   private snapChaseCamera(x: number, z: number, yaw: number): void {
     const camX = x - Math.cos(yaw) * CHASE_HORIZ_DIST;
     const camY = CHASE_CAMERA_HEIGHT_OFFSET + CHASE_VERT_HEIGHT;
     const camZ = z - Math.sin(yaw) * CHASE_HORIZ_DIST;
 
-    this.camera.fov = CHASE_FOV;
+    this.camera.fov = this.getChaseFov(false);
     this.camera.updateProjectionMatrix();
     this.camera.position.set(camX, camY, camZ);
     this.currentLookAt.set(x + Math.cos(yaw) * 2.0, CHASE_CAMERA_HEIGHT_OFFSET, z + Math.sin(yaw) * 2.0);
@@ -478,8 +497,11 @@ export class ArenaScene {
   }
 
   private snapSpectateCamera(): void {
-    this.camera.fov = SPECTATE_CAMERA_FOV_DEG;
-    this.camera.updateProjectionMatrix();
+    const targetFov = this.getSpectateFov();
+    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+      this.camera.fov = targetFov;
+      this.camera.updateProjectionMatrix();
+    }
     this.camera.position.set(0, SPECTATE_HEIGHT, 0.01);
     this.currentLookAt.set(0, 0, 0);
     this.camera.lookAt(this.currentLookAt);
@@ -547,8 +569,9 @@ export class ArenaScene {
       this.lobbyAngle += dt * 0.14;
       const dist = 54;
       this.camera.position.set(Math.cos(this.lobbyAngle) * dist, 34, Math.sin(this.lobbyAngle) * dist);
-      if (Math.abs(this.camera.fov - CHASE_FOV) > 0.05) {
-        this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, CHASE_FOV, 0.1);
+      const lobbyFov = this.getChaseFov(false);
+      if (Math.abs(this.camera.fov - lobbyFov) > 0.05) {
+        this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, lobbyFov, 0.1);
         this.camera.updateProjectionMatrix();
       }
       this.currentLookAt.set(0, 0, 0);
@@ -567,7 +590,7 @@ export class ArenaScene {
       this.smoothTarget.z += (local.z - this.smoothTarget.z) * smoothFactor;
 
       const yaw = this.localYaw;
-      const desiredFov = local.boosting ? CHASE_FOV + 6 : CHASE_FOV;
+      const desiredFov = this.getChaseFov(local.boosting);
       if (Math.abs(this.camera.fov - desiredFov) > 0.05) {
         this.camera.fov += (desiredFov - this.camera.fov) * (1 - Math.exp(-dt * 8));
         this.camera.updateProjectionMatrix();
@@ -610,7 +633,7 @@ export class ArenaScene {
 
       this.camera.position.lerpVectors(this.transitionStartPos, destPos, t);
       this.currentLookAt.lerpVectors(this.transitionStartLook, destLook, t);
-      this.camera.fov = THREE.MathUtils.lerp(this.transitionStartFov, SPECTATE_CAMERA_FOV_DEG, t);
+      this.camera.fov = THREE.MathUtils.lerp(this.transitionStartFov, this.getSpectateFov(), t);
       this.camera.updateProjectionMatrix();
       this.camera.lookAt(this.currentLookAt);
 
