@@ -267,104 +267,174 @@ export function App() {
     }
   }, [room, releaseLock, resetSteerControl]);
 
-  // WebSocket lifecycle
+  // WebSocket lifecycle with StrictMode guard, auto-reconnect, and tunnel keepalive ping
   useEffect(() => {
-    const ws = new WebSocket(getWsUrl());
-    socketRef.current = ws;
+    let disposed = false;
+    let activeWs: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let pingInterval: number | null = null;
+    let retryAttempt = 0;
 
-    ws.addEventListener('open', () => {
-      setConnectionState('connected');
-      setErrorMessage(null);
-    });
-
-    ws.addEventListener('close', () => {
-      setConnectionState('disconnected');
-    });
-
-    ws.addEventListener('message', (event) => {
-      const message = JSON.parse(String(event.data)) as ServerMessage;
-      switch (message.type) {
-        case 'room_joined': {
-          playerIdRef.current = message.playerId;
-          setPlayerId(message.playerId);
-          setRoom(message.room);
-          setErrorMessage(null);
-          sceneRef.current?.setLocalPlayer(message.playerId);
-          break;
-        }
-        case 'room_updated': {
-          setRoom(message.room);
-          break;
-        }
-        case 'round_started': {
-          setRoundBanner(null);
-          setKillFeed([]);
-          const meCycle = message.cycles.find((c) => c.playerId === playerIdRef.current);
-          const amAlive = Boolean(meCycle?.alive);
-          localAliveRef.current = amAlive;
-          if (meCycle) {
-            localYawRef.current = meCycle.heading;
-            updateTurboHud(meCycle.boostCooldown, meCycle.boosting);
-          }
-          sceneRef.current?.resetRound(message.cycles, message.barriers, amAlive);
-          break;
-        }
-        case 'countdown_tick': {
-          setCountdown(message.value);
-          if (message.value === 'GO') {
-            window.setTimeout(() => {
-              setCountdown((prev) => (prev === 'GO' ? null : prev));
-            }, 600);
-          }
-          break;
-        }
-        case 'game_state': {
-          sceneRef.current?.applyGameState(message.snapshot.cycles);
-          const meCycle = message.snapshot.cycles.find((c) => c.playerId === playerIdRef.current);
-          if (meCycle) {
-            localAliveRef.current = meCycle.alive;
-            updateTurboHud(meCycle.boostCooldown, meCycle.boosting);
-          }
-          break;
-        }
-        case 'barriers_spawned': {
-          sceneRef.current?.addBarriers(message.barriers);
-          break;
-        }
-        case 'player_eliminated': {
-          const ev: EliminationEvent = message.event;
-          const id = feedSeqRef.current++;
-          setKillFeed((prev) => [...prev.slice(-3), { id, message: ev.message }]);
-          if (ev.victimId === playerIdRef.current) {
-            localAliveRef.current = false;
-            resetSteerControl();
-            if (touchEnabledRef.current) {
-              navigator.vibrate?.([35, 25, 45]);
-            }
-            sceneRef.current?.triggerDeathToSpectate();
-          }
-          break;
-        }
-        case 'round_ended': {
-          resetSteerControl();
-          if (message.winnerName) {
-            setRoundBanner(`${message.winnerName} wins Round ${message.round}!`);
-          } else {
-            setRoundBanner(`Round ${message.round} complete`);
-          }
-          break;
-        }
-        case 'error': {
-          setErrorMessage(message.message);
-          break;
-        }
-        case 'pong':
-          break;
+    const clearTimers = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
-    });
+      if (pingInterval !== null) {
+        window.clearInterval(pingInterval);
+        pingInterval = null;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed || reconnectTimer !== null) return;
+      const delayMs = Math.min(400 * Math.pow(1.8, retryAttempt), 3000);
+      retryAttempt += 1;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, delayMs);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      clearTimers();
+
+      const ws = new WebSocket(getWsUrl());
+      activeWs = ws;
+      socketRef.current = ws;
+
+      ws.addEventListener('open', () => {
+        if (disposed || activeWs !== ws) return;
+        retryAttempt = 0;
+        setConnectionState('connected');
+        setErrorMessage(null);
+
+        // Keep WebSocket alive across Cloudflare Tunnel (~100s idle timeout)
+        pingInterval = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping', clientTime: Date.now() } satisfies ClientMessage));
+          }
+        }, 25000);
+      });
+
+      ws.addEventListener('close', () => {
+        if (disposed || activeWs !== ws) return;
+        if (pingInterval !== null) {
+          window.clearInterval(pingInterval);
+          pingInterval = null;
+        }
+        setConnectionState('disconnected');
+        scheduleReconnect();
+      });
+
+      ws.addEventListener('message', (event) => {
+        if (disposed || activeWs !== ws) return;
+        const message = JSON.parse(String(event.data)) as ServerMessage;
+        switch (message.type) {
+          case 'room_joined': {
+            playerIdRef.current = message.playerId;
+            setPlayerId(message.playerId);
+            setRoom(message.room);
+            setErrorMessage(null);
+            sceneRef.current?.setLocalPlayer(message.playerId);
+            break;
+          }
+          case 'room_updated': {
+            setRoom(message.room);
+            break;
+          }
+          case 'round_started': {
+            setRoundBanner(null);
+            setKillFeed([]);
+            const meCycle = message.cycles.find((c) => c.playerId === playerIdRef.current);
+            const amAlive = Boolean(meCycle?.alive);
+            localAliveRef.current = amAlive;
+            if (meCycle) {
+              localYawRef.current = meCycle.heading;
+              updateTurboHud(meCycle.boostCooldown, meCycle.boosting);
+            }
+            sceneRef.current?.resetRound(message.cycles, message.barriers, amAlive);
+            break;
+          }
+          case 'countdown_tick': {
+            setCountdown(message.value);
+            if (message.value === 'GO') {
+              window.setTimeout(() => {
+                setCountdown((prev) => (prev === 'GO' ? null : prev));
+              }, 600);
+            }
+            break;
+          }
+          case 'game_state': {
+            sceneRef.current?.applyGameState(message.snapshot.cycles);
+            const meCycle = message.snapshot.cycles.find((c) => c.playerId === playerIdRef.current);
+            if (meCycle) {
+              localAliveRef.current = meCycle.alive;
+              updateTurboHud(meCycle.boostCooldown, meCycle.boosting);
+            }
+            break;
+          }
+          case 'barriers_spawned': {
+            sceneRef.current?.addBarriers(message.barriers);
+            break;
+          }
+          case 'player_eliminated': {
+            const ev: EliminationEvent = message.event;
+            const id = feedSeqRef.current++;
+            setKillFeed((prev) => [...prev.slice(-3), { id, message: ev.message }]);
+            if (ev.victimId === playerIdRef.current) {
+              localAliveRef.current = false;
+              resetSteerControl();
+              if (touchEnabledRef.current) {
+                navigator.vibrate?.([35, 25, 45]);
+              }
+              sceneRef.current?.triggerDeathToSpectate();
+            }
+            break;
+          }
+          case 'round_ended': {
+            resetSteerControl();
+            if (message.winnerName) {
+              setRoundBanner(`${message.winnerName} wins Round ${message.round}!`);
+            } else {
+              setRoundBanner(`Round ${message.round} complete`);
+            }
+            break;
+          }
+          case 'error': {
+            setErrorMessage(message.message);
+            break;
+          }
+          case 'pong':
+            break;
+        }
+      });
+    };
+
+    // Defer by 0ms so React StrictMode's immediate unmount cancels before opening/aborting a dummy socket
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, 0);
+
+    const onWakeOrOnline = () => {
+      if (disposed) return;
+      if (!activeWs || activeWs.readyState === WebSocket.CLOSED) {
+        retryAttempt = 0;
+        connect();
+      }
+    };
+    window.addEventListener('online', onWakeOrOnline);
 
     return () => {
-      ws.close();
+      disposed = true;
+      clearTimers();
+      window.removeEventListener('online', onWakeOrOnline);
+      if (activeWs) {
+        activeWs.close();
+        activeWs = null;
+      }
       socketRef.current = null;
     };
   }, [updateTurboHud, resetSteerControl]);
