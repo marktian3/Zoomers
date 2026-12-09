@@ -601,80 +601,13 @@ button:disabled {
   display: none;
 }
 
-/* Mobile Mode Toggle (Lobby + In-Game) */
-.mobile-mode-card {
-  margin-bottom: 16px;
-  padding: 11px 12px;
-  border-radius: 10px;
-  background: rgba(0, 140, 255, 0.1);
-  border: 1px solid rgba(0, 210, 255, 0.28);
-}
-
-.mobile-mode-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 8px;
-}
-
-.mobile-mode-desc {
-  font-size: 0.8rem;
-  color: #b5d6f7;
-  line-height: 1.38;
-}
-
-.mode-toggle {
-  display: inline-flex;
-  padding: 3px;
-  border-radius: 999px;
-  background: rgba(4, 9, 22, 0.88);
-  border: 1px solid rgba(0, 240, 255, 0.34);
-}
-
-.mode-toggle-btn {
-  padding: 5px 12px;
-  border-radius: 999px;
-  background: transparent;
-  color: #8ca8cc;
-  font-size: 0.76rem;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  touch-action: manipulation;
-}
-
-.mode-toggle-btn.is-active {
-  background: linear-gradient(135deg, #00e1ff, #0077ff);
-  color: #031020;
-  box-shadow: 0 0 12px rgba(0, 225, 255, 0.4);
-}
-
-.in-game-mode-switcher {
-  position: absolute;
-  top: calc(12px + env(safe-area-inset-top, 0px));
-  left: calc(12px + env(safe-area-inset-left, 0px));
-  z-index: 4;
-  display: inline-flex;
-  padding: 3px;
-  border-radius: 999px;
-  background: rgba(5, 11, 26, 0.84);
-  border: 1px solid rgba(0, 240, 255, 0.36);
-  backdrop-filter: blur(8px);
-  pointer-events: auto;
-  touch-action: manipulation;
-}
-
-.kill-feed.has-touch-switcher {
-  top: calc(54px + env(safe-area-inset-top, 0px));
-}
-
-/* Mobile Touch Controls: Left Steer Zone (Joystick / Swipe) + Right Boost Button */
+/* Mobile Touch Controls: Left Swipe-to-Steer Pad + Right Boost Button */
 .touch-steer-zone {
   position: absolute;
   left: 0;
   bottom: 0;
-  top: 72px;
-  width: 58%;
+  top: 0;
+  width: 62%;
   z-index: 3;
   touch-action: none;
 }
@@ -682,39 +615,34 @@ button:disabled {
 .touch-steer-widget {
   position: absolute;
   left: calc(18px + env(safe-area-inset-left, 0px));
-  bottom: calc(22px + env(safe-area-inset-bottom, 0px));
-  width: 156px;
-  height: 60px;
+  bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  width: 152px;
+  height: 56px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 8px;
+  padding: 0 10px;
   border-radius: 999px;
-  background: rgba(5, 11, 26, 0.72);
-  border: 1.5px solid rgba(0, 240, 255, 0.42);
-  box-shadow: 0 0 22px rgba(0, 240, 255, 0.14);
+  background: rgba(5, 11, 26, 0.68);
+  border: 1.5px solid rgba(0, 240, 255, 0.32);
+  box-shadow: 0 0 20px rgba(0, 240, 255, 0.12);
   backdrop-filter: blur(6px);
   pointer-events: none;
-  transition: border-color 120ms ease, box-shadow 120ms ease;
-}
-
-.touch-steer-widget[data-mode='swipe'] {
-  border-radius: 16px;
-  border-style: dashed;
+  transition: border-color 120ms ease, box-shadow 120ms ease, background 120ms ease;
 }
 
 .touch-steer-widget[data-active='true'] {
-  border-style: solid;
-  border-color: #00f0ff;
-  box-shadow: 0 0 28px rgba(0, 240, 255, 0.34);
+  background: rgba(6, 16, 36, 0.82);
+  border-color: #55ffff;
+  box-shadow: 0 0 28px rgba(0, 240, 255, 0.36);
 }
 
 .steer-arrow {
   font-size: 1.35rem;
   font-weight: 800;
   line-height: 1;
-  color: rgba(0, 240, 255, 0.65);
-  width: 14px;
+  color: rgba(0, 240, 255, 0.62);
+  width: 12px;
   text-align: center;
 }
 
@@ -727,30 +655,22 @@ button:disabled {
   justify-content: center;
 }
 
-.touch-steer-hint {
-  font-size: 0.65rem;
-  font-weight: 800;
-  letter-spacing: 0.16em;
-  color: rgba(175, 225, 255, 0.55);
-  pointer-events: none;
+.touch-steer-rail {
+  width: 82%;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(0, 240, 255, 0.2);
 }
 
 .touch-steer-knob {
   position: absolute;
-  width: 44px;
-  height: 44px;
+  width: 38px;
+  height: 38px;
   border-radius: 50%;
-  background: radial-gradient(circle at 35% 30%, #9ff8ff, #00c8ff 65%, #0066cc 100%);
+  background: radial-gradient(circle at 35% 30%, #b5fbff, #00c8ff 65%, #0066cc 100%);
   border: 2px solid #e6ffff;
   box-shadow: 0 0 16px rgba(0, 240, 255, 0.65);
   will-change: transform;
-}
-
-.touch-steer-widget[data-mode='swipe'] .touch-steer-knob {
-  width: 18px;
-  height: 38px;
-  border-radius: 9px;
-  background: linear-gradient(180deg, #9ff8ff, #00b8ff);
 }
 
 @keyframes boostPulse {

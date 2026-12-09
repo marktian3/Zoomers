@@ -20,7 +20,6 @@ import {
 import { ArenaScene } from './engine/ArenaScene';
 
 type ConnectionState = 'connecting' | 'connected' | 'disconnected';
-export type MobileControlMode = 'joystick' | 'swipe';
 
 interface FeedItem {
   id: number;
@@ -29,33 +28,20 @@ interface FeedItem {
 
 interface ActiveSteerPointer {
   id: number;
-  startX: number;
   lastX: number;
+  visualOffset: number;
 }
 
 const MOUSE_SENSITIVITY = 0.0032; // rad per pixel of mouse movement
 const KEYBOARD_TURN_SPEED = 4.6; // rad per second fallback for A/D or Arrow keys
-const JOYSTICK_MAX_OFFSET_PX = 52; // horizontal thumb travel from center for 100% turn rate
-const JOYSTICK_DEADZONE = 0.06;
-const JOYSTICK_MAX_TURN_SPEED = 6.2; // rad per second at full stick deflection
-const TOUCH_SWIPE_SENSITIVITY = 0.018; // rad per pixel of horizontal thumb swipe
+const TOUCH_SWIPE_SENSITIVITY = 0.018; // rad per pixel of horizontal thumb drag/swipe
+const STEER_TRACK_OFFSET_PX = 48; // visual thumb puck travel range inside track
 const BOOST_RING_RADIUS = 38;
 const BOOST_RING_CIRCUMFERENCE = 2 * Math.PI * BOOST_RING_RADIUS;
-const MOBILE_MODE_STORAGE_KEY = 'zoomers.mobileControlMode';
 
 function detectCoarsePointer(): boolean {
   if (typeof window === 'undefined') return false;
   return Boolean(window.matchMedia?.('(pointer: coarse)').matches);
-}
-
-function readSavedMobileMode(): MobileControlMode {
-  try {
-    const saved = window.localStorage.getItem(MOBILE_MODE_STORAGE_KEY);
-    if (saved === 'swipe' || saved === 'joystick') return saved;
-  } catch {
-    // Ignore storage access errors in restricted/private browsing contexts
-  }
-  return 'joystick';
 }
 
 function getWsUrl(): string {
@@ -88,7 +74,6 @@ export function App() {
   const localYawRef = useRef<number>(0);
   const pendingBoostRef = useRef<boolean>(false);
   const keysHeldRef = useRef<{ left: boolean; right: boolean }>({ left: false, right: false });
-  const joystickAxisRef = useRef<number>(0);
   const activeSteerPointerRef = useRef<ActiveSteerPointer | null>(null);
   const lastBoostStateRef = useRef<{ cooldown: number; boosting: boolean; remaining: number }>({
     cooldown: TURBO_INITIAL_COOLDOWN_GAME_SEC,
@@ -108,16 +93,12 @@ export function App() {
   const [killFeed, setKillFeed] = useState<FeedItem[]>([]);
   const [pointerLocked, setPointerLocked] = useState(false);
   const [touchEnabled, setTouchEnabled] = useState<boolean>(() => detectCoarsePointer());
-  const [mobileMode, setMobileMode] = useState<MobileControlMode>(() => readSavedMobileMode());
 
   const touchEnabledRef = useRef<boolean>(touchEnabled);
-  const mobileModeRef = useRef<MobileControlMode>(mobileMode);
   touchEnabledRef.current = touchEnabled;
-  mobileModeRef.current = mobileMode;
 
   const resetSteerControl = useCallback(() => {
     activeSteerPointerRef.current = null;
-    joystickAxisRef.current = 0;
     if (steerWidgetRef.current) {
       steerWidgetRef.current.dataset.active = 'false';
       steerWidgetRef.current.style.left = '';
@@ -128,20 +109,6 @@ export function App() {
       steerKnobRef.current.style.transform = 'translate3d(0px, 0px, 0px)';
     }
   }, []);
-
-  const selectMobileMode = useCallback(
-    (mode: MobileControlMode) => {
-      setMobileMode(mode);
-      mobileModeRef.current = mode;
-      resetSteerControl();
-      try {
-        window.localStorage.setItem(MOBILE_MODE_STORAGE_KEY, mode);
-      } catch {
-        // Ignore storage write errors
-      }
-    },
-    [resetSteerControl],
-  );
 
   const resetClientRoomState = useCallback(() => {
     playerIdRef.current = null;
@@ -538,19 +505,8 @@ export function App() {
         return;
       }
 
-      const stickRaw =
-        touchEnabledRef.current && mobileModeRef.current === 'joystick'
-          ? joystickAxisRef.current
-          : 0;
       const keyTurn = (keysHeldRef.current.right ? 1 : 0) - (keysHeldRef.current.left ? 1 : 0);
-
-      if (stickRaw !== 0) {
-        const curved = Math.sign(stickRaw) * Math.pow(Math.abs(stickRaw), 1.15);
-        localYawRef.current = normalizeAngle(
-          localYawRef.current + curved * JOYSTICK_MAX_TURN_SPEED * dt,
-        );
-        sceneRef.current?.setLocalYaw(localYawRef.current);
-      } else if (keyTurn !== 0) {
+      if (keyTurn !== 0) {
         localYawRef.current = normalizeAngle(localYawRef.current + keyTurn * KEYBOARD_TURN_SPEED * dt);
         sceneRef.current?.setLocalYaw(localYawRef.current);
       }
@@ -608,25 +564,22 @@ export function App() {
 
     activeSteerPointerRef.current = {
       id: e.pointerId,
-      startX: e.clientX,
       lastX: e.clientX,
+      visualOffset: 0,
     };
-    joystickAxisRef.current = 0;
 
     const widget = steerWidgetRef.current;
     const zone = steerZoneRef.current;
     if (widget && zone) {
       widget.dataset.active = 'true';
-      if (mobileModeRef.current === 'joystick') {
-        const rect = zone.getBoundingClientRect();
-        const halfW = 78;
-        const halfH = 30;
-        const clampedX = Math.max(halfW + 10, Math.min(rect.width - halfW - 10, e.clientX - rect.left));
-        const clampedY = Math.max(halfH + 10, Math.min(rect.height - halfH - 14, e.clientY - rect.top));
-        widget.style.left = `${(clampedX - halfW).toFixed(1)}px`;
-        widget.style.top = `${(clampedY - halfH).toFixed(1)}px`;
-        widget.style.bottom = 'auto';
-      }
+      const rect = zone.getBoundingClientRect();
+      const halfW = 76;
+      const halfH = 28;
+      const clampedX = Math.max(halfW + 12, Math.min(rect.width - halfW - 12, e.clientX - rect.left));
+      const clampedY = Math.max(halfH + 16, Math.min(rect.height - halfH - 16, e.clientY - rect.top));
+      widget.style.left = `${(clampedX - halfW).toFixed(1)}px`;
+      widget.style.top = `${(clampedY - halfH).toFixed(1)}px`;
+      widget.style.bottom = 'auto';
     }
     if (steerKnobRef.current) {
       steerKnobRef.current.style.transform = 'translate3d(0px, 0px, 0px)';
@@ -637,26 +590,21 @@ export function App() {
     const active = activeSteerPointerRef.current;
     if (!active || active.id !== e.pointerId) return;
 
-    const totalDx = e.clientX - active.startX;
-    const clampedPx = Math.max(-JOYSTICK_MAX_OFFSET_PX, Math.min(JOYSTICK_MAX_OFFSET_PX, totalDx));
+    const stepDx = e.clientX - active.lastX;
+    if (stepDx === 0) return;
+    active.lastX = e.clientX;
+
+    active.visualOffset = Math.max(
+      -STEER_TRACK_OFFSET_PX,
+      Math.min(STEER_TRACK_OFFSET_PX, active.visualOffset + stepDx),
+    );
     if (steerKnobRef.current) {
-      steerKnobRef.current.style.transform = `translate3d(${clampedPx.toFixed(1)}px, 0px, 0px)`;
+      steerKnobRef.current.style.transform = `translate3d(${active.visualOffset.toFixed(1)}px, 0px, 0px)`;
     }
 
-    if (mobileModeRef.current === 'joystick') {
-      const norm = clampedPx / JOYSTICK_MAX_OFFSET_PX;
-      const abs = Math.abs(norm);
-      joystickAxisRef.current =
-        abs <= JOYSTICK_DEADZONE
-          ? 0
-          : Math.sign(norm) * ((abs - JOYSTICK_DEADZONE) / (1 - JOYSTICK_DEADZONE));
-    } else {
-      const stepDx = e.clientX - active.lastX;
-      active.lastX = e.clientX;
-      if (roomPhaseRef.current === 'playing' && localAliveRef.current && stepDx !== 0) {
-        localYawRef.current = normalizeAngle(localYawRef.current + stepDx * TOUCH_SWIPE_SENSITIVITY);
-        sceneRef.current?.setLocalYaw(localYawRef.current);
-      }
+    if (roomPhaseRef.current === 'playing' && localAliveRef.current) {
+      localYawRef.current = normalizeAngle(localYawRef.current + stepDx * TOUCH_SWIPE_SENSITIVITY);
+      sceneRef.current?.setLocalYaw(localYawRef.current);
     }
   };
 
@@ -807,39 +755,12 @@ export function App() {
                     ))}
                   </ul>
 
-                  {touchEnabled ? (
-                    <div className="mobile-mode-card">
-                      <div className="mobile-mode-header">
-                        <span className="label-small">STEERING MODE</span>
-                        <div className="mode-toggle" role="group" aria-label="Mobile steering mode">
-                          <button
-                            type="button"
-                            className={`mode-toggle-btn ${mobileMode === 'joystick' ? 'is-active' : ''}`}
-                            onClick={() => selectMobileMode('joystick')}
-                          >
-                            Joystick
-                          </button>
-                          <button
-                            type="button"
-                            className={`mode-toggle-btn ${mobileMode === 'swipe' ? 'is-active' : ''}`}
-                            onClick={() => selectMobileMode('swipe')}
-                          >
-                            Swipe
-                          </button>
-                        </div>
-                      </div>
-                      <div className="mobile-mode-desc">
-                        {mobileMode === 'joystick'
-                          ? 'Slide left thumb left/right to turn • Tap right BOOST button'
-                          : 'Swipe left thumb horizontally to flick steering • Tap right BOOST button'}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="controls-hint">
-                      <strong>Controls:</strong> Move mouse to steer • Left Click (or Space) for Turbo
-                      Boost
-                    </div>
-                  )}
+                  <div className="controls-hint">
+                    <strong>Controls:</strong>{' '}
+                    {touchEnabled
+                      ? 'Drag or swipe left thumb to steer • Tap bolt button on right to boost'
+                      : 'Move mouse to steer • Left Click (or Space) to boost'}
+                  </div>
 
                   <div className="lobby-actions">
                     {currentPlayer?.isHost ? (
@@ -878,29 +799,6 @@ export function App() {
       {/* Active Gameplay HUD */}
       {inMatch && (
         <>
-          {/* Live Mobile Mode Switcher (Joystick <-> Swipe) */}
-          {touchEnabled && room.phase !== 'match_over' && !isSpectating && (
-            <div
-              className="in-game-mode-switcher"
-              onPointerDown={(e) => e.stopPropagation()}
-            >
-              <button
-                type="button"
-                className={`mode-toggle-btn ${mobileMode === 'joystick' ? 'is-active' : ''}`}
-                onClick={() => selectMobileMode('joystick')}
-              >
-                Joystick
-              </button>
-              <button
-                type="button"
-                className={`mode-toggle-btn ${mobileMode === 'swipe' ? 'is-active' : ''}`}
-                onClick={() => selectMobileMode('swipe')}
-              >
-                Swipe
-              </button>
-            </div>
-          )}
-
           {/* Top-right Scoreboard */}
           <div className="scoreboard">
             <div className="scoreboard-header">
@@ -956,7 +854,7 @@ export function App() {
 
           {/* Top-left Kill Feed */}
           {killFeed.length > 0 && (
-            <div className={`kill-feed ${touchEnabled ? 'has-touch-switcher' : ''}`}>
+            <div className="kill-feed">
               {killFeed.map((item) => (
                 <div key={item.id} className="kill-feed-item">
                   {item.message}
@@ -1064,7 +962,7 @@ export function App() {
             </div>
           )}
 
-          {/* Mobile Multi-Touch Controls: Left Steer Zone (Joystick / Swipe) + Right Boost Button */}
+          {/* Mobile Multi-Touch Controls: Left Swipe-to-Steer Zone + Right Boost Button */}
           {showTurboBar && touchEnabled && (
             <>
               <div
@@ -1076,19 +974,12 @@ export function App() {
                 onPointerCancel={handleSteerPointerEnd}
                 onLostPointerCapture={handleSteerPointerEnd}
               >
-                <div
-                  ref={steerWidgetRef}
-                  className="touch-steer-widget"
-                  data-mode={mobileMode}
-                  data-active="false"
-                >
+                <div ref={steerWidgetRef} className="touch-steer-widget" data-active="false">
                   <span className="steer-arrow" aria-hidden="true">
                     ‹
                   </span>
                   <div className="touch-steer-track">
-                    <span className="touch-steer-hint">
-                      {mobileMode === 'joystick' ? 'STEER' : 'SWIPE'}
-                    </span>
+                    <div className="touch-steer-rail" />
                     <div ref={steerKnobRef} className="touch-steer-knob" />
                   </div>
                   <span className="steer-arrow" aria-hidden="true">
