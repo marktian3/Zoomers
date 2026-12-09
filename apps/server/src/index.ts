@@ -21,7 +21,9 @@ const wss = new WebSocketServer({
   path: '/ws',
 });
 
-wss.on('connection', (socket) => {
+wss.on('connection', (socket, req) => {
+  req.socket.setNoDelay(true);
+
   socket.on('message', (raw) => {
     let message: ClientMessage;
     try {

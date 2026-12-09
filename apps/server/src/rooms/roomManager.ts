@@ -38,7 +38,8 @@ interface Room {
   isSoloPractice: boolean;
   tickInterval: ReturnType<typeof setInterval> | null;
   timers: Set<ReturnType<typeof setTimeout>>;
-  lastTickMs: number;
+  lastTickPerfMs: number;
+  simClockMs: number;
 }
 
 export class RoomManager {
@@ -72,7 +73,8 @@ export class RoomManager {
       isSoloPractice: false,
       tickInterval: null,
       timers: new Set(),
-      lastTickMs: Date.now(),
+      lastTickPerfMs: performance.now(),
+      simClockMs: 0,
     };
 
     this.rooms.set(code, room);
@@ -311,7 +313,8 @@ export class RoomManager {
       if (room.phase !== 'countdown' || !room.sim) return;
       room.phase = 'playing';
       room.sim.active = true;
-      room.lastTickMs = Date.now();
+      room.lastTickPerfMs = performance.now();
+      room.simClockMs = 0;
       this.broadcast(room, { type: 'countdown_tick', value: 'GO' });
       this.broadcast(room, { type: 'room_updated', room: this.toSnapshot(room) });
 
@@ -324,9 +327,10 @@ export class RoomManager {
   private tickRoom(room: Room): void {
     if (room.phase !== 'playing' || !room.sim) return;
 
-    const now = Date.now();
-    const dtReal = Math.min((now - room.lastTickMs) / 1000, 0.05);
-    room.lastTickMs = now;
+    const nowPerf = performance.now();
+    const dtReal = Math.min((nowPerf - room.lastTickPerfMs) / 1000, 0.05);
+    room.lastTickPerfMs = nowPerf;
+    room.simClockMs += dtReal * 1000;
 
     const { newBarriers, collisions } = stepSimulation(room.sim, dtReal);
 
@@ -352,7 +356,7 @@ export class RoomManager {
     this.broadcast(room, {
       type: 'game_state',
       snapshot: {
-        serverTime: now,
+        serverTime: room.simClockMs,
         round: room.round,
         cycles: Array.from(room.sim.cycles.values(), serializeCycleState),
       },

@@ -8,10 +8,14 @@ import {
   CHASE_CAMERA_HEIGHT_OFFSET,
   CHASE_CAMERA_PITCH_DEG,
   CHASE_CAMERA_SMOOTH_SEC,
+  CYCLE_BASE_SPEED,
+  CYCLE_TURN_RATE_RAD,
+  SIM_SPEED_MULTIPLIER,
   SPECTATE_CAMERA_DISTANCE,
   SPECTATE_CAMERA_FOV_DEG,
   SPECTATE_DELAY_MS,
   SPECTATE_TRANSITION_MS,
+  TURBO_SPEED_MULTIPLIER,
   normalizeAngle,
   shortestAngleDelta,
   type BarrierPoint,
@@ -26,15 +30,25 @@ interface VisualCycle {
   bodyMaterials: THREE.MeshStandardMaterial[];
   flameMesh: THREE.Mesh;
   color: THREE.Color;
-  // Interpolation state
+  // Smoothed visual state rendered each frame
   x: number;
   z: number;
   heading: number;
-  targetX: number;
-  targetZ: number;
-  targetHeading: number;
+  bankRoll: number;
+  // Exponentially decaying visual error offset so packet arrivals have zero discontinuity
+  errX: number;
+  errZ: number;
+  errHeading: number;
+  // Latest authoritative server snapshot for kinematic dead-reckoning
+  snapX: number;
+  snapZ: number;
+  snapHeading: number;
+  snapTargetYaw: number;
+  snapServerTimeMs: number;
+  moving: boolean;
   alive: boolean;
   boosting: boolean;
+  boostRemaining: number;
 }
 
 interface ExplosionParticle {
@@ -47,6 +61,7 @@ interface ExplosionParticle {
 }
 
 const MAX_BARRIERS = 16000;
+const MAX_EXTRAPOLATION_SEC = 0.12; // Cap forward dead-reckoning at 120ms if connection stalls
 const CHASE_FOV = 46;
 const CHASE_PITCH_RAD = (CHASE_CAMERA_PITCH_DEG * Math.PI) / 180;
 const CHASE_HORIZ_DIST = CHASE_CAMERA_DISTANCE * Math.cos(CHASE_PITCH_RAD);
@@ -86,6 +101,10 @@ export class ArenaScene {
   private transitionStartFov = CHASE_FOV;
   private transitionStarted = false;
 
+  // Monotonic server-to-client clock offset for jitter-free kinematic projection
+  private serverClockOffsetMs = 0;
+  private hasServerClockSync = false;
+
   private animationFrameId: number | null = null;
   private lastFrameMs = performance.now();
 
@@ -121,6 +140,11 @@ export class ArenaScene {
       opacity: 0.9,
     });
     this.barrierMesh = new THREE.InstancedMesh(barrierGeo, barrierMat, MAX_BARRIERS);
+    // Pre-allocate instanceColor and stream both buffers dynamically so spawning segments
+    // never triggers a mid-round shader recompile or full 1.2MB static VBO re-upload
+    this.barrierMesh.setColorAt(0, this.barrierColorTmp);
+    this.barrierMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.barrierMesh.instanceColor?.setUsage(THREE.DynamicDrawUsage);
     this.barrierMesh.count = 0;
     this.barrierMesh.frustumCulled = false;
     this.scene.add(this.barrierMesh);
@@ -157,9 +181,10 @@ export class ArenaScene {
 
   resetRound(cycles: CycleState[], barriers: BarrierPoint[], localIsAlive: boolean): void {
     this.clearRoundObjects();
+    this.hasServerClockSync = false;
 
     for (const state of cycles) {
-      this.upsertCycle(state, true);
+      this.upsertCycle(state, true, 0, performance.now());
     }
     this.addBarriers(barriers);
 
@@ -175,11 +200,24 @@ export class ArenaScene {
     }
   }
 
-  applyGameState(cycles: CycleState[]): void {
+  applyGameState(cycles: CycleState[], serverTimeMs: number): void {
+    const clientNowMs = performance.now();
+    const sampleOffset = serverTimeMs - clientNowMs;
+    if (!this.hasServerClockSync || Math.abs(sampleOffset - this.serverClockOffsetMs) > 500) {
+      this.serverClockOffsetMs = sampleOffset;
+      this.hasServerClockSync = true;
+    } else if (sampleOffset > this.serverClockOffsetMs) {
+      // Un-delayed packet establishes tighter upper bound on server clock offset
+      this.serverClockOffsetMs = sampleOffset;
+    } else {
+      // Gently track slow clock drift or baseline latency shifts without reacting to single-packet jitter
+      this.serverClockOffsetMs += (sampleOffset - this.serverClockOffsetMs) * 0.01;
+    }
+
     for (const state of cycles) {
       const existing = this.cycles.get(state.playerId);
       const wasAlive = existing?.alive ?? true;
-      this.upsertCycle(state, false);
+      this.upsertCycle(state, false, serverTimeMs, clientNowMs);
 
       if (wasAlive && !state.alive) {
         const hex = this.playerColors.get(state.playerId) ?? '#00f0ff';
@@ -193,7 +231,7 @@ export class ArenaScene {
   }
 
   addBarriers(barriers: BarrierPoint[]): void {
-    let added = false;
+    const startIdx = this.barrierCount;
     for (const b of barriers) {
       if (this.barrierCount >= MAX_BARRIERS) break;
       if (this.barrierIds.has(b.id)) continue;
@@ -209,13 +247,15 @@ export class ArenaScene {
       const hex = this.playerColors.get(b.ownerId) ?? '#00f0ff';
       this.barrierColorTmp.set(hex);
       this.barrierMesh.setColorAt(idx, this.barrierColorTmp);
-      added = true;
     }
 
-    if (added) {
+    const addedCount = this.barrierCount - startIdx;
+    if (addedCount > 0) {
       this.barrierMesh.count = this.barrierCount;
+      this.barrierMesh.instanceMatrix.addUpdateRange(startIdx * 16, addedCount * 16);
       this.barrierMesh.instanceMatrix.needsUpdate = true;
       if (this.barrierMesh.instanceColor) {
+        this.barrierMesh.instanceColor.addUpdateRange(startIdx * 3, addedCount * 3);
         this.barrierMesh.instanceColor.needsUpdate = true;
       }
     }
@@ -252,11 +292,16 @@ export class ArenaScene {
     this.barrierCount = 0;
     this.barrierIds.clear();
     this.barrierMesh.count = 0;
-    this.barrierMesh.instanceMatrix.needsUpdate = true;
   }
 
-  private upsertCycle(state: CycleState, immediate: boolean): void {
+  private upsertCycle(
+    state: CycleState,
+    immediate: boolean,
+    serverTimeMs: number,
+    clientNowMs: number,
+  ): void {
     let visual = this.cycles.get(state.playerId);
+    const isNew = !visual;
     if (!visual) {
       visual = this.createCycleMesh(state.playerId, this.playerColors.get(state.playerId) ?? '#00f0ff');
       visual.x = state.x;
@@ -266,22 +311,52 @@ export class ArenaScene {
       this.scene.add(visual.group);
     }
 
-    visual.targetX = state.x;
-    visual.targetZ = state.z;
-    visual.targetHeading = state.heading;
+    const prevX = visual.x;
+    const prevZ = visual.z;
+    const prevHeading = visual.heading;
+
+    visual.snapX = state.x;
+    visual.snapZ = state.z;
+    visual.snapHeading = state.heading;
+    visual.snapTargetYaw = state.targetYaw;
+    visual.snapServerTimeMs = serverTimeMs;
+    visual.moving = !immediate && state.alive;
     visual.alive = state.alive;
     visual.boosting = state.boosting;
+    visual.boostRemaining = state.boostRemaining;
 
-    if (immediate) {
+    if (immediate || isNew || !state.alive) {
       visual.x = state.x;
       visual.z = state.z;
       visual.heading = state.heading;
+      visual.bankRoll = 0;
+      visual.errX = 0;
+      visual.errZ = 0;
+      visual.errHeading = 0;
+    } else {
+      const proj = this.projectCycleKinematics(visual, clientNowMs);
+      const errX = prevX - proj.x;
+      const errZ = prevZ - proj.z;
+      // Absorb small discrepancy into smooth decay offset; snap only if tabbed-out (>4 units off)
+      if (errX * errX + errZ * errZ <= 16) {
+        visual.errX = errX;
+        visual.errZ = errZ;
+        visual.errHeading = shortestAngleDelta(proj.heading, prevHeading);
+      } else {
+        visual.x = proj.x;
+        visual.z = proj.z;
+        visual.heading = proj.heading;
+        visual.errX = 0;
+        visual.errZ = 0;
+        visual.errHeading = 0;
+      }
     }
 
     visual.group.visible = state.alive;
     if (immediate) {
       visual.group.position.set(visual.x, 0.3, visual.z);
       visual.group.rotation.y = -visual.heading;
+      visual.group.rotation.x = 0;
     }
   }
 
@@ -352,11 +427,19 @@ export class ArenaScene {
       x: 0,
       z: 0,
       heading: 0,
-      targetX: 0,
-      targetZ: 0,
-      targetHeading: 0,
+      bankRoll: 0,
+      errX: 0,
+      errZ: 0,
+      errHeading: 0,
+      snapX: 0,
+      snapZ: 0,
+      snapHeading: 0,
+      snapTargetYaw: 0,
+      snapServerTimeMs: 0,
+      moving: false,
       alive: true,
       boosting: false,
+      boostRemaining: 0,
     };
   }
 
@@ -507,22 +590,84 @@ export class ArenaScene {
     this.camera.lookAt(this.currentLookAt);
   }
 
-  private updateCycles(dt: number): void {
-    const posBlend = 1 - Math.exp(-dt * 28);
-    const angleBlend = 1 - Math.exp(-dt * 30);
+  private projectCycleKinematics(
+    c: VisualCycle,
+    nowMs: number,
+  ): { x: number; z: number; heading: number } {
+    if (!c.moving || !this.hasServerClockSync) {
+      return { x: c.snapX, z: c.snapZ, heading: c.snapHeading };
+    }
+
+    const elapsedRealSec = THREE.MathUtils.clamp(
+      (nowMs + this.serverClockOffsetMs - c.snapServerTimeMs) / 1000,
+      0,
+      MAX_EXTRAPOLATION_SEC,
+    );
+    if (elapsedRealSec <= 0) {
+      return { x: c.snapX, z: c.snapZ, heading: c.snapHeading };
+    }
+
+    const dtGame = elapsedRealSec * SIM_SPEED_MULTIPLIER;
+    const speed =
+      c.boosting && c.boostRemaining > 0
+        ? CYCLE_BASE_SPEED * TURBO_SPEED_MULTIPLIER
+        : CYCLE_BASE_SPEED;
+    const desiredYaw = c.playerId === this.localPlayerId ? this.localYaw : c.snapTargetYaw;
+    const deltaYaw = shortestAngleDelta(c.snapHeading, desiredYaw);
+    const turnTime = Math.min(dtGame, Math.abs(deltaYaw) / CYCLE_TURN_RATE_RAD);
+    const straightTime = dtGame - turnTime;
+
+    let x = c.snapX;
+    let z = c.snapZ;
+    let heading = c.snapHeading;
+
+    if (turnTime > 1e-5) {
+      const omega = Math.sign(deltaYaw) * CYCLE_TURN_RATE_RAD;
+      const endHeading = c.snapHeading + omega * turnTime;
+      const radius = speed / omega;
+      x += radius * (Math.sin(endHeading) - Math.sin(c.snapHeading));
+      z -= radius * (Math.cos(endHeading) - Math.cos(c.snapHeading));
+      heading = normalizeAngle(endHeading);
+    }
+
+    if (straightTime > 0) {
+      x += Math.cos(heading) * speed * straightTime;
+      z += Math.sin(heading) * speed * straightTime;
+    }
+
+    return {
+      x: THREE.MathUtils.clamp(x, -ARENA_PLAYABLE_HALF, ARENA_PLAYABLE_HALF),
+      z: THREE.MathUtils.clamp(z, -ARENA_PLAYABLE_HALF, ARENA_PLAYABLE_HALF),
+      heading,
+    };
+  }
+
+  private updateCycles(dt: number, nowMs: number): void {
+    const posErrDecay = Math.exp(-dt * 22);
+    const rotErrDecay = Math.exp(-dt * 26);
+    const bankBlend = 1 - Math.exp(-dt * 18);
 
     for (const c of this.cycles.values()) {
       if (!c.alive) continue;
 
-      c.x += (c.targetX - c.x) * posBlend;
-      c.z += (c.targetZ - c.z) * posBlend;
-      const dHeading = shortestAngleDelta(c.heading, c.targetHeading);
-      c.heading = normalizeAngle(c.heading + dHeading * angleBlend);
+      c.errX *= posErrDecay;
+      c.errZ *= posErrDecay;
+      c.errHeading *= rotErrDecay;
+
+      const proj = this.projectCycleKinematics(c, nowMs);
+      const prevHeading = c.heading;
+      c.x = proj.x + c.errX;
+      c.z = proj.z + c.errZ;
+      c.heading = normalizeAngle(proj.heading + c.errHeading);
 
       c.group.position.set(c.x, 0.3, c.z);
       c.group.rotation.y = -c.heading;
-      // Subtle banking roll proportional to turning rate
-      c.group.rotation.x = THREE.MathUtils.clamp(-dHeading * 1.4, -0.35, 0.35);
+
+      // Smooth frame-rate-independent banking roll proportional to angular turn velocity
+      const turnRate = dt > 1e-4 ? shortestAngleDelta(prevHeading, c.heading) / dt : 0;
+      const targetBank = THREE.MathUtils.clamp(-turnRate * 0.022, -0.35, 0.35);
+      c.bankRoll += (targetBank - c.bankRoll) * bankBlend;
+      c.group.rotation.x = c.bankRoll;
 
       // Boost visual flare and thruster elongation
       const glowMat = c.bodyMaterials[1]!;
@@ -661,7 +806,7 @@ export class ArenaScene {
       const dt = Math.min((nowMs - this.lastFrameMs) / 1000, 0.05);
       this.lastFrameMs = nowMs;
 
-      this.updateCycles(dt);
+      this.updateCycles(dt, nowMs);
       this.updateExplosions(dt);
       this.updateCamera(dt, nowMs);
       this.renderer.render(this.scene, this.camera);

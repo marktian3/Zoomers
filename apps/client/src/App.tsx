@@ -392,7 +392,10 @@ export function App() {
             break;
           }
           case 'game_state': {
-            sceneRef.current?.applyGameState(message.snapshot.cycles);
+            sceneRef.current?.applyGameState(
+              message.snapshot.cycles,
+              message.snapshot.serverTime,
+            );
             const meCycle = message.snapshot.cycles.find((c) => c.playerId === playerIdRef.current);
             if (meCycle) {
               localAliveRef.current = meCycle.alive;
