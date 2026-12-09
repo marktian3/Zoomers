@@ -31,11 +31,54 @@ interface ActiveSteerPointer {
   lastX: number;
 }
 
-const MOUSE_SENSITIVITY = 0.0032; // rad per pixel of mouse movement
-const KEYBOARD_TURN_SPEED = 4.6; // rad per second fallback for A/D or Arrow keys
-const TOUCH_SWIPE_SENSITIVITY = 0.018; // rad per pixel of horizontal thumb drag/swipe
+interface ControlSettings {
+  mouseScale: number;
+  keyTurnScale: number;
+  swipeScale: number;
+}
+
+const DEFAULT_SETTINGS: ControlSettings = {
+  mouseScale: 1,
+  keyTurnScale: 1,
+  swipeScale: 1,
+};
+
+const SETTINGS_STORAGE_KEY = 'zoomers.controlSettings';
+const BASE_MOUSE_SENSITIVITY = 0.0032; // rad per pixel of mouse movement at 100%
+const BASE_KEYBOARD_TURN_SPEED = 4.6; // rad per second for A/D or Arrow keys at 100%
+const BASE_TOUCH_SWIPE_SENSITIVITY = 0.018; // rad per pixel of horizontal thumb drag/swipe at 100%
 const BOOST_RING_RADIUS = 38;
 const BOOST_RING_CIRCUMFERENCE = 2 * Math.PI * BOOST_RING_RADIUS;
+
+function clampSetting(value: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num * 20) / 20));
+}
+
+function readSavedSettings(): ControlSettings {
+  if (typeof window === 'undefined') return DEFAULT_SETTINGS;
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<ControlSettings>;
+    return {
+      mouseScale: clampSetting(parsed.mouseScale, 0.3, 2.5, 1),
+      keyTurnScale: clampSetting(parsed.keyTurnScale, 0.5, 2.0, 1),
+      swipeScale: clampSetting(parsed.swipeScale, 0.4, 2.4, 1),
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+function GearIcon() {
+  return (
+    <svg className="gear-svg" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M19.14 12.94c.04-.31.06-.63.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.04 7.04 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.05.3-.07.62-.07.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.47.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58ZM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2Z" />
+    </svg>
+  );
+}
 
 function detectCoarsePointer(): boolean {
   if (typeof window === 'undefined') return false;
@@ -86,9 +129,41 @@ export function App() {
   const [killFeed, setKillFeed] = useState<FeedItem[]>([]);
   const [pointerLocked, setPointerLocked] = useState(false);
   const [touchEnabled, setTouchEnabled] = useState<boolean>(() => detectCoarsePointer());
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settings, setSettings] = useState<ControlSettings>(() => readSavedSettings());
 
   const touchEnabledRef = useRef<boolean>(touchEnabled);
+  const settingsOpenRef = useRef<boolean>(settingsOpen);
+  const settingsRef = useRef<ControlSettings>(settings);
+  const wasPointerLockedRef = useRef<boolean>(false);
+  const programmaticUnlockRef = useRef<boolean>(false);
+  const lastLockAutoOpenMsRef = useRef<number>(0);
+
   touchEnabledRef.current = touchEnabled;
+  settingsOpenRef.current = settingsOpen;
+  settingsRef.current = settings;
+
+  const updateSettings = useCallback((patch: Partial<ControlSettings>) => {
+    setSettings((prev) => {
+      const next: ControlSettings = {
+        mouseScale: clampSetting(patch.mouseScale ?? prev.mouseScale, 0.3, 2.5, prev.mouseScale),
+        keyTurnScale: clampSetting(
+          patch.keyTurnScale ?? prev.keyTurnScale,
+          0.5,
+          2.0,
+          prev.keyTurnScale,
+        ),
+        swipeScale: clampSetting(patch.swipeScale ?? prev.swipeScale, 0.4, 2.4, prev.swipeScale),
+      };
+      settingsRef.current = next;
+      try {
+        window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage write errors
+      }
+      return next;
+    });
+  }, []);
 
   const resetSteerControl = useCallback(() => {
     activeSteerPointerRef.current = null;
@@ -99,6 +174,7 @@ export function App() {
     roomPhaseRef.current = 'lobby';
     localAliveRef.current = false;
     if (document.pointerLockElement) {
+      programmaticUnlockRef.current = true;
       document.exitPointerLock?.();
     }
     resetSteerControl();
@@ -170,9 +246,32 @@ export function App() {
 
   const releaseLock = useCallback(() => {
     if (document.pointerLockElement) {
+      programmaticUnlockRef.current = true;
       document.exitPointerLock?.();
     }
   }, []);
+
+  const openSettings = useCallback(() => {
+    keysHeldRef.current.left = false;
+    keysHeldRef.current.right = false;
+    resetSteerControl();
+    releaseLock();
+    setSettingsOpen(true);
+  }, [releaseLock, resetSteerControl]);
+
+  const closeSettings = useCallback(
+    (relockIfPlaying = true) => {
+      setSettingsOpen(false);
+      settingsOpenRef.current = false;
+      const inActiveDrive =
+        (roomPhaseRef.current === 'countdown' || roomPhaseRef.current === 'playing') &&
+        localAliveRef.current;
+      if (relockIfPlaying && !touchEnabledRef.current && inActiveDrive) {
+        requestLock();
+      }
+    },
+    [requestLock],
+  );
 
   // Auto-enable touch controls on coarse-pointer changes or first real touch contact
   useEffect(() => {
@@ -226,6 +325,9 @@ export function App() {
     if (room.phase === 'lobby' || room.phase === 'match_over') {
       releaseLock();
       resetSteerControl();
+      if (room.phase === 'match_over') {
+        setSettingsOpen(false);
+      }
       if (room.phase === 'lobby') {
         sceneRef.current.enterLobbyView();
         setRoundBanner(null);
@@ -419,22 +521,44 @@ export function App() {
     };
   }, [updateTurboHud, releaseLock, resetSteerControl, resetClientRoomState]);
 
-  // Pointer lock, mouse steering, left-click boost, keyboard, and 60Hz input sender
+  // Pointer lock, mouse steering, left-click boost, keyboard, ESC menu, and 60Hz input sender
   useEffect(() => {
     const onPointerLockChange = () => {
-      setPointerLocked(document.pointerLockElement === canvasRef.current);
+      const locked = document.pointerLockElement === canvasRef.current;
+      const wasLocked = wasPointerLockedRef.current;
+      wasPointerLockedRef.current = locked;
+      setPointerLocked(locked);
+
+      if (locked) {
+        programmaticUnlockRef.current = false;
+        setSettingsOpen(false);
+      } else if (wasLocked) {
+        const wasProgrammatic = programmaticUnlockRef.current;
+        programmaticUnlockRef.current = false;
+        const inActiveDrive =
+          (roomPhaseRef.current === 'countdown' || roomPhaseRef.current === 'playing') &&
+          localAliveRef.current;
+        if (!wasProgrammatic && inActiveDrive) {
+          keysHeldRef.current.left = false;
+          keysHeldRef.current.right = false;
+          lastLockAutoOpenMsRef.current = performance.now();
+          setSettingsOpen(true);
+        }
+      }
     };
 
     const onMouseMove = (e: MouseEvent) => {
+      if (settingsOpenRef.current) return;
       if (document.pointerLockElement !== canvasRef.current) return;
       if (roomPhaseRef.current !== 'playing' || !localAliveRef.current) return;
 
-      localYawRef.current = normalizeAngle(localYawRef.current + e.movementX * MOUSE_SENSITIVITY);
+      const sens = BASE_MOUSE_SENSITIVITY * settingsRef.current.mouseScale;
+      localYawRef.current = normalizeAngle(localYawRef.current + e.movementX * sens);
       sceneRef.current?.setLocalYaw(localYawRef.current);
     };
 
     const onMouseDown = (e: MouseEvent) => {
-      if (touchEnabledRef.current) return;
+      if (settingsOpenRef.current || touchEnabledRef.current) return;
       if (e.button !== 0) return;
       const inPlay = roomPhaseRef.current === 'countdown' || roomPhaseRef.current === 'playing';
       if (!inPlay || !localAliveRef.current) return;
@@ -452,6 +576,19 @@ export function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Escape') {
+        if (performance.now() - lastLockAutoOpenMsRef.current < 150) return;
+        if (roomPhaseRef.current === 'match_over') return;
+        e.preventDefault();
+        if (settingsOpenRef.current) {
+          setSettingsOpen(false);
+        } else {
+          openSettings();
+        }
+        return;
+      }
+
+      if (settingsOpenRef.current) return;
       if (roomPhaseRef.current !== 'playing' || !localAliveRef.current) return;
       if (e.code === 'KeyA' || e.code === 'ArrowLeft') {
         keysHeldRef.current.left = true;
@@ -477,7 +614,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
 
-    // 60Hz input sender + analog joystick / keyboard steering integrator
+    // 60Hz input sender + keyboard steering integrator
     let lastTime = performance.now();
     const intervalId = window.setInterval(() => {
       const now = performance.now();
@@ -489,9 +626,12 @@ export function App() {
         return;
       }
 
-      const keyTurn = (keysHeldRef.current.right ? 1 : 0) - (keysHeldRef.current.left ? 1 : 0);
+      const keyTurn = settingsOpenRef.current
+        ? 0
+        : (keysHeldRef.current.right ? 1 : 0) - (keysHeldRef.current.left ? 1 : 0);
       if (keyTurn !== 0) {
-        localYawRef.current = normalizeAngle(localYawRef.current + keyTurn * KEYBOARD_TURN_SPEED * dt);
+        const turnSpeed = BASE_KEYBOARD_TURN_SPEED * settingsRef.current.keyTurnScale;
+        localYawRef.current = normalizeAngle(localYawRef.current + keyTurn * turnSpeed * dt);
         sceneRef.current?.setLocalYaw(localYawRef.current);
       }
 
@@ -513,7 +653,7 @@ export function App() {
       window.removeEventListener('keyup', onKeyUp);
       window.clearInterval(intervalId);
     };
-  }, [requestLock, sendMessage]);
+  }, [requestLock, openSettings, sendMessage]);
 
   const currentPlayer = room?.players.find((p) => p.id === playerId) ?? null;
   const inMatch = room !== null && room.phase !== 'lobby';
@@ -560,8 +700,9 @@ export function App() {
     if (stepDx === 0) return;
     active.lastX = e.clientX;
 
-    if (roomPhaseRef.current === 'playing' && localAliveRef.current) {
-      localYawRef.current = normalizeAngle(localYawRef.current + stepDx * TOUCH_SWIPE_SENSITIVITY);
+    if (roomPhaseRef.current === 'playing' && localAliveRef.current && !settingsOpenRef.current) {
+      const sens = BASE_TOUCH_SWIPE_SENSITIVITY * settingsRef.current.swipeScale;
+      localYawRef.current = normalizeAngle(localYawRef.current + stepDx * sens);
       sceneRef.current?.setLocalYaw(localYawRef.current);
     }
   };
@@ -588,6 +729,7 @@ export function App() {
       .filter((name): name is string => Boolean(name)) ?? [];
 
   const handleStartMatch = () => {
+    setSettingsOpen(false);
     if (!touchEnabledRef.current) {
       requestLock();
     }
@@ -595,11 +737,16 @@ export function App() {
   };
 
   const handleStartSolo = () => {
+    setSettingsOpen(false);
     if (!touchEnabledRef.current) {
       requestLock();
     }
     sendMessage({ type: 'start_solo', playerName });
   };
+
+  const hasCustomSensitivity = touchEnabled
+    ? settings.swipeScale !== 1
+    : settings.mouseScale !== 1 || settings.keyTurnScale !== 1;
 
   return (
     <div className="viewport">
@@ -609,19 +756,16 @@ export function App() {
       {(!room || room.phase === 'lobby') && (
         <>
           <div className="status-bar">
+            <span className="pill">Server: {connectionState}</span>
             <button
               type="button"
-              className={`pill pill-btn ${touchEnabled ? 'is-active' : ''}`}
-              onClick={() => {
-                const next = !touchEnabled;
-                setTouchEnabled(next);
-                if (next) releaseLock();
-                else resetSteerControl();
-              }}
+              className="gear-btn"
+              aria-label="Open Settings"
+              title="Settings (ESC)"
+              onClick={openSettings}
             >
-              Touch Controls: {touchEnabled ? 'On' : 'Off'}
+              <GearIcon />
             </button>
-            <span className="pill">Server: {connectionState}</span>
           </div>
 
           <div className="hud-overlay">
@@ -774,27 +918,28 @@ export function App() {
       {/* Active Gameplay HUD */}
       {inMatch && (
         <>
-          {/* Top-right Scoreboard / Solo HUD */}
+          {/* Top-left Settings / Pause Button */}
+          {room.phase !== 'match_over' && (
+            <button
+              type="button"
+              className="gear-btn in-game-gear-btn"
+              aria-label="Settings and Pause Menu"
+              title="Settings (ESC)"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={openSettings}
+            >
+              <GearIcon />
+              {!touchEnabled && <span className="gear-esc-tag">ESC</span>}
+            </button>
+          )}
+
+          {/* Top-right Read-Only Scoreboard / Solo Badge */}
           <div className={`scoreboard ${room.isSolo ? 'is-solo' : ''}`}>
             {room.isSolo ? (
-              <>
-                <div className="scoreboard-header">
-                  <span>SOLO</span>
-                  <span>ROUND {room.round}</span>
-                </div>
-                <div
-                  className="scoreboard-actions"
-                  onPointerDown={(e) => e.stopPropagation()}
-                >
-                  <button
-                    type="button"
-                    className="hud-exit-btn"
-                    onClick={() => sendMessage({ type: 'leave_room' })}
-                  >
-                    ← Exit Solo
-                  </button>
-                </div>
-              </>
+              <div className="scoreboard-header">
+                <span>SOLO</span>
+                <span>ROUND {room.round}</span>
+              </div>
             ) : (
               <>
                 <div className="scoreboard-header">
@@ -822,30 +967,6 @@ export function App() {
                     </li>
                   ))}
                 </ul>
-                {room.phase !== 'match_over' && (
-                  <div
-                    className="scoreboard-actions"
-                    onPointerDown={(e) => e.stopPropagation()}
-                  >
-                    {currentPlayer?.isHost ? (
-                      <button
-                        type="button"
-                        className="hud-exit-btn"
-                        onClick={() => sendMessage({ type: 'return_to_lobby' })}
-                      >
-                        ← Lobby
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="hud-exit-btn"
-                        onClick={() => sendMessage({ type: 'leave_room' })}
-                      >
-                        ← Leave
-                      </button>
-                    )}
-                  </div>
-                )}
               </>
             )}
           </div>
@@ -943,9 +1064,9 @@ export function App() {
           {/* Desktop Bottom-center Turbo Boost Bar & Pointer Lock prompt */}
           {showTurboBar && !touchEnabled && (
             <div className="bottom-hud">
-              {!pointerLocked && (
+              {!pointerLocked && !settingsOpen && (
                 <button type="button" className="lock-hint" onClick={requestLock}>
-                  Click arena to lock mouse &amp; steer (ESC to unlock • A/D + Space also work)
+                  Click arena to lock mouse &amp; steer • ESC for menu
                 </button>
               )}
               <div ref={turboFrameRef} className="turbo-frame" data-state="charging">
@@ -1004,6 +1125,176 @@ export function App() {
             </>
           )}
         </>
+      )}
+
+      {/* Universal Settings & Pause Modal (ESC on Desktop / Gear Icon on All Devices) */}
+      {settingsOpen && (
+        <div
+          className="settings-backdrop"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              closeSettings(true);
+            }
+          }}
+        >
+          <div className="panel settings-panel" role="dialog" aria-modal="true" aria-label="Settings">
+            <div className="settings-header">
+              <div>
+                <div className="label-small">{inMatch ? 'GAME MENU' : 'PREFERENCES'}</div>
+                <h2 className="settings-title">Settings</h2>
+              </div>
+              {hasCustomSensitivity && (
+                <button
+                  type="button"
+                  className="settings-reset-btn"
+                  onClick={() =>
+                    updateSettings(
+                      touchEnabled
+                        ? { swipeScale: 1 }
+                        : { mouseScale: 1, keyTurnScale: 1 },
+                    )
+                  }
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
+            {touchEnabled ? (
+              <div className="setting-group">
+                <div className="setting-label-row">
+                  <label htmlFor="swipe-sens">Swipe Sensitivity</label>
+                  <span className="setting-value">{Math.round(settings.swipeScale * 100)}%</span>
+                </div>
+                <input
+                  id="swipe-sens"
+                  className="setting-slider"
+                  type="range"
+                  min={0.4}
+                  max={2.4}
+                  step={0.05}
+                  value={settings.swipeScale}
+                  onChange={(e) => updateSettings({ swipeScale: Number(e.target.value) })}
+                />
+              </div>
+            ) : (
+              <>
+                <div className="setting-group">
+                  <div className="setting-label-row">
+                    <label htmlFor="mouse-sens">Mouse Sensitivity</label>
+                    <span className="setting-value">{Math.round(settings.mouseScale * 100)}%</span>
+                  </div>
+                  <input
+                    id="mouse-sens"
+                    className="setting-slider"
+                    type="range"
+                    min={0.3}
+                    max={2.5}
+                    step={0.05}
+                    value={settings.mouseScale}
+                    onChange={(e) => updateSettings({ mouseScale: Number(e.target.value) })}
+                  />
+                </div>
+
+                <div className="setting-group">
+                  <div className="setting-label-row">
+                    <label htmlFor="key-sens">Key Turn Speed (A / D)</label>
+                    <span className="setting-value">{Math.round(settings.keyTurnScale * 100)}%</span>
+                  </div>
+                  <input
+                    id="key-sens"
+                    className="setting-slider"
+                    type="range"
+                    min={0.5}
+                    max={2.0}
+                    step={0.05}
+                    value={settings.keyTurnScale}
+                    onChange={(e) => updateSettings({ keyTurnScale: Number(e.target.value) })}
+                  />
+                </div>
+              </>
+            )}
+
+            <div className="setting-toggle-row">
+              <div>
+                <div className="setting-toggle-title">Touch Controls</div>
+                <div className="setting-toggle-sub">Full-screen swipe &amp; on-screen boost</div>
+              </div>
+              <button
+                type="button"
+                className={`pill pill-btn ${touchEnabled ? 'is-active' : ''}`}
+                onClick={() => {
+                  const next = !touchEnabled;
+                  setTouchEnabled(next);
+                  if (next) releaseLock();
+                  else resetSteerControl();
+                }}
+              >
+                {touchEnabled ? 'On' : 'Off'}
+              </button>
+            </div>
+
+            <div className="settings-actions">
+              <button type="button" className="btn-primary" onClick={() => closeSettings(true)}>
+                {inMatch ? 'Resume' : 'Done'}
+              </button>
+
+              {inMatch && room.phase !== 'match_over' && (
+                <>
+                  {room.isSolo ? (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-leave"
+                      onClick={() => {
+                        closeSettings(false);
+                        sendMessage({ type: 'leave_room' });
+                      }}
+                    >
+                      Exit Solo
+                    </button>
+                  ) : currentPlayer?.isHost ? (
+                    <div className="row">
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ flex: 1 }}
+                        onClick={() => {
+                          closeSettings(false);
+                          sendMessage({ type: 'return_to_lobby' });
+                        }}
+                      >
+                        Back to Lobby
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-leave"
+                        style={{ flex: 1 }}
+                        onClick={() => {
+                          closeSettings(false);
+                          sendMessage({ type: 'leave_room' });
+                        }}
+                      >
+                        Leave Room
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-leave"
+                      onClick={() => {
+                        closeSettings(false);
+                        sendMessage({ type: 'leave_room' });
+                      }}
+                    >
+                      Leave Match
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
