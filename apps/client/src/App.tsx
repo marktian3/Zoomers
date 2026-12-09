@@ -594,6 +594,13 @@ export function App() {
     sendMessage({ type: 'start_game' });
   };
 
+  const handleStartSolo = () => {
+    if (!touchEnabledRef.current) {
+      requestLock();
+    }
+    sendMessage({ type: 'start_solo', playerName });
+  };
+
   return (
     <div className="viewport">
       <canvas ref={canvasRef} className="arena-canvas" />
@@ -638,14 +645,24 @@ export function App() {
                     />
                   </div>
 
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    disabled={connectionState !== 'connected'}
-                    onClick={() => sendMessage({ type: 'create_room', playerName })}
-                  >
-                    Create Room
-                  </button>
+                  <div className="home-actions">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={connectionState !== 'connected'}
+                      onClick={() => sendMessage({ type: 'create_room', playerName })}
+                    >
+                      Create Room
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-solo"
+                      disabled={connectionState !== 'connected'}
+                      onClick={handleStartSolo}
+                    >
+                      Play Solo
+                    </button>
+                  </div>
 
                   <div className="divider">OR JOIN WITH 4-LETTER CODE</div>
 
@@ -757,56 +774,79 @@ export function App() {
       {/* Active Gameplay HUD */}
       {inMatch && (
         <>
-          {/* Top-right Scoreboard */}
-          <div className="scoreboard">
-            <div className="scoreboard-header">
-              <span>ROUND {room.round}</span>
-              <span>GOAL: {room.winsToVictory}</span>
-            </div>
-            <div className="scoreboard-code">ROOM {room.code}</div>
-            <ul className="scoreboard-list">
-              {room.players.map((p) => (
-                <li
-                  key={p.id}
-                  className={`scoreboard-row ${p.isAlive ? '' : 'is-dead'} ${p.id === playerId ? 'is-me' : ''}`}
+          {/* Top-right Scoreboard / Solo HUD */}
+          <div className={`scoreboard ${room.isSolo ? 'is-solo' : ''}`}>
+            {room.isSolo ? (
+              <>
+                <div className="scoreboard-header">
+                  <span>SOLO</span>
+                  <span>ROUND {room.round}</span>
+                </div>
+                <div
+                  className="scoreboard-actions"
+                  onPointerDown={(e) => e.stopPropagation()}
                 >
-                  <span className="player-name">
-                    <span
-                      className="life-dot"
-                      style={{
-                        backgroundColor: p.isAlive ? p.color : 'transparent',
-                        borderColor: p.color,
-                      }}
-                    />
-                    <span style={{ color: p.color }}>{p.name}</span>
-                  </span>
-                  <span className="score-value">{p.score}</span>
-                </li>
-              ))}
-            </ul>
-            {room.phase !== 'match_over' && (
-              <div
-                className="scoreboard-actions"
-                onPointerDown={(e) => e.stopPropagation()}
-              >
-                {currentPlayer?.isHost ? (
-                  <button
-                    type="button"
-                    className="hud-exit-btn"
-                    onClick={() => sendMessage({ type: 'return_to_lobby' })}
-                  >
-                    {room.players.length === 1 ? '← End Solo' : '← Lobby'}
-                  </button>
-                ) : (
                   <button
                     type="button"
                     className="hud-exit-btn"
                     onClick={() => sendMessage({ type: 'leave_room' })}
                   >
-                    ← Leave
+                    ← Exit Solo
                   </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="scoreboard-header">
+                  <span>ROUND {room.round}</span>
+                  <span>GOAL: {room.winsToVictory}</span>
+                </div>
+                <div className="scoreboard-code">ROOM {room.code}</div>
+                <ul className="scoreboard-list">
+                  {room.players.map((p) => (
+                    <li
+                      key={p.id}
+                      className={`scoreboard-row ${p.isAlive ? '' : 'is-dead'} ${p.id === playerId ? 'is-me' : ''}`}
+                    >
+                      <span className="player-name">
+                        <span
+                          className="life-dot"
+                          style={{
+                            backgroundColor: p.isAlive ? p.color : 'transparent',
+                            borderColor: p.color,
+                          }}
+                        />
+                        <span style={{ color: p.color }}>{p.name}</span>
+                      </span>
+                      <span className="score-value">{p.score}</span>
+                    </li>
+                  ))}
+                </ul>
+                {room.phase !== 'match_over' && (
+                  <div
+                    className="scoreboard-actions"
+                    onPointerDown={(e) => e.stopPropagation()}
+                  >
+                    {currentPlayer?.isHost ? (
+                      <button
+                        type="button"
+                        className="hud-exit-btn"
+                        onClick={() => sendMessage({ type: 'return_to_lobby' })}
+                      >
+                        ← Lobby
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="hud-exit-btn"
+                        onClick={() => sendMessage({ type: 'leave_room' })}
+                      >
+                        ← Leave
+                      </button>
+                    )}
+                  </div>
                 )}
-              </div>
+              </>
             )}
           </div>
 
@@ -843,9 +883,11 @@ export function App() {
                   type="button"
                   className="btn-secondary banner-action-btn"
                   onPointerDown={(e) => e.stopPropagation()}
-                  onClick={() => sendMessage({ type: 'return_to_lobby' })}
+                  onClick={() =>
+                    sendMessage({ type: room.isSolo ? 'leave_room' : 'return_to_lobby' })
+                  }
                 >
-                  Back to Lobby
+                  {room.isSolo ? 'Exit Solo' : 'Back to Lobby'}
                 </button>
               )}
             </div>

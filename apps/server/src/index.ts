@@ -42,6 +42,9 @@ wss.on('connection', (socket, req) => {
       case 'create_room':
         roomManager.createRoom(socket, message.playerName);
         break;
+      case 'start_solo':
+        roomManager.startSolo(socket, message.playerName);
+        break;
       case 'join_room':
         roomManager.joinRoom(socket, message.code, message.playerName);
         break;

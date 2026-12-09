@@ -29,6 +29,7 @@ interface ConnectedPlayer extends PlayerSummary {
 
 interface Room {
   code: string;
+  isSoloOnly: boolean;
   phase: RoomPhase;
   round: number;
   arenaSize: number;
@@ -64,6 +65,7 @@ export class RoomManager {
 
     const room: Room = {
       code,
+      isSoloOnly: false,
       phase: 'lobby',
       round: 0,
       arenaSize: ARENA_VISUAL_SIZE,
@@ -87,12 +89,56 @@ export class RoomManager {
     });
   }
 
+  startSolo(socket: WebSocket, rawName: string): void {
+    this.leaveCurrentRoom(socket);
+
+    const code = this.generateUniqueCode();
+    const playerId = crypto.randomUUID();
+    const player: ConnectedPlayer = {
+      id: playerId,
+      name: this.sanitizeName(rawName, 'Rider'),
+      color: PLAYER_COLORS[0],
+      isHost: true,
+      isReady: true,
+      isAlive: true,
+      score: 0,
+      socket,
+    };
+
+    const room: Room = {
+      code,
+      isSoloOnly: true,
+      phase: 'lobby',
+      round: 0,
+      arenaSize: ARENA_VISUAL_SIZE,
+      winnerIds: [],
+      players: new Map([[playerId, player]]),
+      sim: null,
+      isSoloPractice: true,
+      tickInterval: null,
+      timers: new Set(),
+      lastTickPerfMs: performance.now(),
+      simClockMs: 0,
+    };
+
+    this.rooms.set(code, room);
+    this.socketMembership.set(socket, { roomCode: code, playerId });
+
+    this.send(socket, {
+      type: 'room_joined',
+      playerId,
+      room: this.toSnapshot(room),
+    });
+
+    this.startNextRound(room);
+  }
+
   joinRoom(socket: WebSocket, rawCode: string, rawName: string): void {
     this.leaveCurrentRoom(socket);
 
     const code = rawCode.trim().toUpperCase();
     const room = this.rooms.get(code);
-    if (!room) {
+    if (!room || room.isSoloOnly) {
       this.send(socket, {
         type: 'error',
         code: 'ROOM_NOT_FOUND',
@@ -507,6 +553,7 @@ export class RoomManager {
   private toSnapshot(room: Room): RoomStateSnapshot {
     return {
       code: room.code,
+      isSolo: room.isSoloOnly,
       phase: room.phase,
       round: room.round,
       winsToVictory: WINS_TO_VICTORY,

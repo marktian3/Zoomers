@@ -12,6 +12,7 @@ export interface PlayerSummary {
 
 export interface RoomStateSnapshot {
   code: string;
+  isSolo: boolean;
   phase: RoomPhase;
   round: number;
   winsToVictory: number;
@@ -58,6 +59,7 @@ export interface GameFrameSnapshot {
 
 export type ClientMessage =
   | { type: 'create_room'; playerName: string }
+  | { type: 'start_solo'; playerName: string }
   | { type: 'join_room'; code: string; playerName: string }
   | { type: 'set_ready'; ready: boolean }
   | { type: 'start_game' }
