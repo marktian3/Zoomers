@@ -8,6 +8,7 @@ import {
 import {
   ROOM_CODE_LENGTH,
   TURBO_COOLDOWN_GAME_SEC,
+  TURBO_DURATION_GAME_SEC,
   TURBO_INITIAL_COOLDOWN_GAME_SEC,
   WINS_TO_VICTORY,
   normalizeAngle,
@@ -68,12 +69,12 @@ export function App() {
   const socketRef = useRef<WebSocket | null>(null);
 
   // Direct DOM refs for 60Hz HUD updates without triggering React re-renders
+  const turboFrameRef = useRef<HTMLDivElement | null>(null);
   const turboFillRef = useRef<HTMLDivElement | null>(null);
   const turboTextRef = useRef<HTMLSpanElement | null>(null);
   const boostBtnRef = useRef<HTMLButtonElement | null>(null);
   const boostRingRef = useRef<SVGCircleElement | null>(null);
   const boostBtnLabelRef = useRef<HTMLSpanElement | null>(null);
-  const boostBtnSubRef = useRef<HTMLSpanElement | null>(null);
 
   // Direct DOM refs for 60–120Hz touch steering visuals without React re-renders
   const steerZoneRef = useRef<HTMLDivElement | null>(null);
@@ -89,9 +90,10 @@ export function App() {
   const keysHeldRef = useRef<{ left: boolean; right: boolean }>({ left: false, right: false });
   const joystickAxisRef = useRef<number>(0);
   const activeSteerPointerRef = useRef<ActiveSteerPointer | null>(null);
-  const lastBoostStateRef = useRef<{ cooldown: number; boosting: boolean }>({
+  const lastBoostStateRef = useRef<{ cooldown: number; boosting: boolean; remaining: number }>({
     cooldown: TURBO_INITIAL_COOLDOWN_GAME_SEC,
     boosting: false,
+    remaining: 0,
   });
   const feedSeqRef = useRef<number>(1);
 
@@ -164,49 +166,47 @@ export function App() {
     ws.send(JSON.stringify(message));
   }, []);
 
-  const updateTurboHud = useCallback((boostCooldown: number, boosting: boolean) => {
-    lastBoostStateRef.current = { cooldown: boostCooldown, boosting };
-    const pct = Math.max(0, Math.min(100, (1 - boostCooldown / TURBO_COOLDOWN_GAME_SEC) * 100));
-    const state = boosting ? 'active' : boostCooldown <= 0 ? 'ready' : 'charging';
+  const updateTurboHud = useCallback(
+    (boostCooldown: number, boosting: boolean, boostRemaining = 0) => {
+      lastBoostStateRef.current = {
+        cooldown: boostCooldown,
+        boosting,
+        remaining: boostRemaining,
+      };
+      const pct = boosting
+        ? Math.max(0, Math.min(100, (boostRemaining / TURBO_DURATION_GAME_SEC) * 100))
+        : Math.max(0, Math.min(100, (1 - boostCooldown / TURBO_COOLDOWN_GAME_SEC) * 100));
+      const state = boosting ? 'active' : boostCooldown <= 0 ? 'ready' : 'charging';
 
-    const fill = turboFillRef.current;
-    const label = turboTextRef.current;
-    if (fill && label) {
-      fill.style.width = `${pct.toFixed(1)}%`;
-      fill.dataset.state = state;
+      const frame = turboFrameRef.current;
+      const fill = turboFillRef.current;
+      const label = turboTextRef.current;
+      if (frame && fill && label) {
+        frame.dataset.state = state;
+        fill.style.width = `${pct.toFixed(1)}%`;
+        fill.dataset.state = state;
 
-      if (boosting) {
-        label.textContent = 'TURBO BOOST ACTIVE';
-      } else if (boostCooldown <= 0) {
-        label.textContent = touchEnabledRef.current
-          ? 'TURBO READY — TAP BOOST'
-          : 'TURBO READY — LEFT CLICK / SPACE';
-      } else {
-        label.textContent = `TURBO CHARGING ${Math.round(pct)}%`;
+        if (boosting) {
+          label.textContent = '';
+        } else if (boostCooldown <= 0) {
+          label.textContent = 'SPACE / CLICK';
+        } else {
+          label.textContent = `${Math.round(pct)}%`;
+        }
       }
-    }
 
-    const boostBtn = boostBtnRef.current;
-    const boostRing = boostRingRef.current;
-    const boostLabel = boostBtnLabelRef.current;
-    const boostSub = boostBtnSubRef.current;
-    if (boostBtn && boostRing && boostLabel && boostSub) {
-      boostBtn.dataset.state = state;
-      const offset = BOOST_RING_CIRCUMFERENCE * (1 - pct / 100);
-      boostRing.style.strokeDashoffset = `${offset.toFixed(2)}`;
-
-      if (boosting) {
-        boostLabel.textContent = 'TURBO';
-        boostSub.textContent = 'ACTIVE';
-      } else if (boostCooldown <= 0) {
-        boostLabel.textContent = 'BOOST';
-        boostSub.textContent = 'READY';
-      } else {
-        boostLabel.textContent = `${Math.round(pct)}%`;
-        boostSub.textContent = 'CHARGE';
+      const boostBtn = boostBtnRef.current;
+      const boostRing = boostRingRef.current;
+      const boostLabel = boostBtnLabelRef.current;
+      if (boostBtn && boostRing && boostLabel) {
+        boostBtn.dataset.state = state;
+        const offset = BOOST_RING_CIRCUMFERENCE * (1 - pct / 100);
+        boostRing.style.strokeDashoffset = `${offset.toFixed(2)}`;
+        boostLabel.textContent = state === 'charging' ? `${Math.round(pct)}%` : '';
       }
-    }
-  }, []);
+    },
+    [],
+  );
 
   const requestLock = useCallback(() => {
     if (touchEnabledRef.current) return;
@@ -377,7 +377,7 @@ export function App() {
             localAliveRef.current = amAlive;
             if (meCycle) {
               localYawRef.current = meCycle.heading;
-              updateTurboHud(meCycle.boostCooldown, meCycle.boosting);
+              updateTurboHud(meCycle.boostCooldown, meCycle.boosting, meCycle.boostRemaining);
             }
             sceneRef.current?.resetRound(message.cycles, message.barriers, amAlive);
             break;
@@ -399,7 +399,7 @@ export function App() {
             const meCycle = message.snapshot.cycles.find((c) => c.playerId === playerIdRef.current);
             if (meCycle) {
               localAliveRef.current = meCycle.alive;
-              updateTurboHud(meCycle.boostCooldown, meCycle.boosting);
+              updateTurboHud(meCycle.boostCooldown, meCycle.boosting, meCycle.boostRemaining);
             }
             break;
           }
@@ -588,7 +588,11 @@ export function App() {
       resetSteerControl();
       return;
     }
-    updateTurboHud(lastBoostStateRef.current.cooldown, lastBoostStateRef.current.boosting);
+    updateTurboHud(
+      lastBoostStateRef.current.cooldown,
+      lastBoostStateRef.current.boosting,
+      lastBoostStateRef.current.remaining,
+    );
   }, [showTurboBar, touchEnabled, updateTurboHud, resetSteerControl]);
 
   const handleSteerPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -1046,10 +1050,15 @@ export function App() {
                   Click arena to lock mouse &amp; steer (ESC to unlock • A/D + Space also work)
                 </button>
               )}
-              <div className="turbo-frame">
-                <div ref={turboFillRef} className="turbo-fill" style={{ width: '50%' }} />
-                <span ref={turboTextRef} className="turbo-label">
-                  TURBO CHARGING 50%
+              <div ref={turboFrameRef} className="turbo-frame" data-state="charging">
+                <div ref={turboFillRef} className="turbo-fill" data-state="charging" style={{ width: '50%' }} />
+                <span className="turbo-label">
+                  <svg className="turbo-bolt-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M13.5 2L5 13.5h6l-1.5 8.5L19 10.5h-6L13.5 2z" />
+                  </svg>
+                  <span ref={turboTextRef} className="turbo-text">
+                    50%
+                  </span>
                 </span>
               </div>
             </div>
@@ -1093,7 +1102,7 @@ export function App() {
                 type="button"
                 className="touch-boost-btn"
                 data-state="charging"
-                aria-label="Activate Turbo Boost"
+                aria-label="Boost"
                 onPointerDown={handleTouchBoostDown}
               >
                 <svg className="touch-boost-ring" viewBox="0 0 88 88" aria-hidden="true">
@@ -1108,11 +1117,11 @@ export function App() {
                     strokeDashoffset={BOOST_RING_CIRCUMFERENCE * 0.5}
                   />
                 </svg>
-                <span ref={boostBtnLabelRef} className="touch-boost-label">
+                <svg className="touch-boost-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M13.5 2L5 13.5h6l-1.5 8.5L19 10.5h-6L13.5 2z" />
+                </svg>
+                <span ref={boostBtnLabelRef} className="touch-boost-pct">
                   50%
-                </span>
-                <span ref={boostBtnSubRef} className="touch-boost-sub">
-                  CHARGE
                 </span>
               </button>
             </>

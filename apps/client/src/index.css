@@ -531,24 +531,34 @@ button:disabled {
 
 .turbo-frame {
   position: relative;
-  width: 280px;
+  width: 220px;
   height: 36px;
-  border-radius: 8px;
+  border-radius: 999px;
   overflow: hidden;
   background: rgba(5, 11, 26, 0.88);
-  border: 1px solid rgba(0, 240, 255, 0.45);
-  box-shadow: 0 0 20px rgba(0, 240, 255, 0.16);
+  border: 1px solid rgba(0, 240, 255, 0.34);
+  box-shadow: 0 0 20px rgba(0, 240, 255, 0.12);
   pointer-events: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.turbo-frame[data-state='ready'] {
+  border-color: #55ffff;
+  box-shadow: 0 0 24px rgba(0, 240, 255, 0.42);
+}
+
+.turbo-frame[data-state='active'] {
+  border-color: #ffffff;
+  box-shadow: 0 0 28px rgba(160, 248, 255, 0.72);
 }
 
 .turbo-fill {
   height: 100%;
-  background: linear-gradient(90deg, #0066cc, #00d9ff);
-  transition: width 60ms linear;
+  background: linear-gradient(90deg, #005bb8, #00c8ff);
 }
 
 .turbo-fill[data-state='ready'] {
-  background: linear-gradient(90deg, #00b8ff, #55ffff);
+  background: linear-gradient(90deg, #00a8ff, #38f8ff);
   box-shadow: 0 0 18px #00f0ff;
 }
 
@@ -562,11 +572,33 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
   font-size: 0.76rem;
   font-weight: 800;
   letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
   color: #ffffff;
   text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+}
+
+.turbo-bolt-icon {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+  opacity: 0.72;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.85));
+  transition: transform 140ms ease, opacity 140ms ease;
+}
+
+.turbo-frame[data-state='ready'] .turbo-bolt-icon,
+.turbo-frame[data-state='active'] .turbo-bolt-icon {
+  opacity: 1;
+  transform: scale(1.12);
+  filter: drop-shadow(0 0 6px rgba(0, 240, 255, 0.85));
+}
+
+.turbo-text:empty {
+  display: none;
 }
 
 /* Mobile Mode Toggle (Lobby + In-Game) */
@@ -744,22 +776,32 @@ button:disabled {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  background: rgba(5, 11, 26, 0.82);
-  border: 1.5px solid rgba(0, 240, 255, 0.35);
-  color: #bfefff;
+  gap: 1px;
+  background: rgba(5, 11, 26, 0.78);
+  border: 1.5px solid rgba(0, 240, 255, 0.24);
+  color: #9ec8e8;
   backdrop-filter: blur(6px);
   touch-action: none;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 90ms ease;
+}
+
+.touch-boost-btn[data-state='charging'] {
+  cursor: default;
+}
+
+.touch-boost-btn[data-state='charging']:active {
+  transform: none;
 }
 
 .touch-boost-btn[data-state='ready'] {
-  background: radial-gradient(circle, rgba(0, 210, 255, 0.32), rgba(5, 14, 34, 0.9));
+  background: radial-gradient(circle, rgba(0, 215, 255, 0.34), rgba(5, 14, 34, 0.92));
   border-color: #55ffff;
   color: #ffffff;
   animation: boostPulse 1.5s ease-in-out infinite;
 }
 
 .touch-boost-btn[data-state='active'] {
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.55), rgba(0, 225, 255, 0.45));
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.52), rgba(0, 225, 255, 0.42));
   border-color: #ffffff;
   color: #ffffff;
   box-shadow: 0 0 34px rgba(140, 248, 255, 0.95);
@@ -776,16 +818,15 @@ button:disabled {
 
 .touch-boost-ring-bg {
   fill: none;
-  stroke: rgba(130, 180, 235, 0.18);
-  stroke-width: 5;
+  stroke: rgba(130, 180, 235, 0.16);
+  stroke-width: 5.5;
 }
 
 .touch-boost-ring-fg {
   fill: none;
-  stroke: #00d9ff;
-  stroke-width: 5;
+  stroke: #00c8ff;
+  stroke-width: 5.5;
   stroke-linecap: round;
-  transition: stroke-dashoffset 60ms linear;
 }
 
 .touch-boost-btn[data-state='ready'] .touch-boost-ring-fg {
@@ -796,21 +837,41 @@ button:disabled {
   stroke: #ffffff;
 }
 
-.touch-boost-label {
+.touch-boost-icon {
   position: relative;
-  font-size: 0.92rem;
-  font-weight: 900;
-  letter-spacing: 0.06em;
-  line-height: 1.1;
+  width: 22px;
+  height: 22px;
+  fill: currentColor;
+  opacity: 0.48;
+  transition: width 140ms ease, height 140ms ease, opacity 140ms ease, filter 140ms ease;
 }
 
-.touch-boost-sub {
+.touch-boost-btn[data-state='ready'] .touch-boost-icon {
+  width: 32px;
+  height: 32px;
+  opacity: 1;
+  filter: drop-shadow(0 0 8px rgba(85, 255, 255, 0.95));
+}
+
+.touch-boost-btn[data-state='active'] .touch-boost-icon {
+  width: 34px;
+  height: 34px;
+  opacity: 1;
+  filter: drop-shadow(0 0 12px #ffffff);
+}
+
+.touch-boost-pct {
   position: relative;
-  margin-top: 2px;
-  font-size: 0.58rem;
+  font-size: 0.78rem;
   font-weight: 800;
-  letter-spacing: 0.14em;
-  opacity: 0.82;
+  letter-spacing: 0.03em;
+  line-height: 1.05;
+  font-variant-numeric: tabular-nums;
+  color: #bfe6ff;
+}
+
+.touch-boost-pct:empty {
+  display: none;
 }
 
 /* Mobile & Compact Viewport Adjustments */
