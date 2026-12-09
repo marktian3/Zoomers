@@ -29,13 +29,11 @@ interface FeedItem {
 interface ActiveSteerPointer {
   id: number;
   lastX: number;
-  visualOffset: number;
 }
 
 const MOUSE_SENSITIVITY = 0.0032; // rad per pixel of mouse movement
 const KEYBOARD_TURN_SPEED = 4.6; // rad per second fallback for A/D or Arrow keys
 const TOUCH_SWIPE_SENSITIVITY = 0.018; // rad per pixel of horizontal thumb drag/swipe
-const STEER_TRACK_OFFSET_PX = 48; // visual thumb puck travel range inside track
 const BOOST_RING_RADIUS = 38;
 const BOOST_RING_CIRCUMFERENCE = 2 * Math.PI * BOOST_RING_RADIUS;
 
@@ -61,11 +59,6 @@ export function App() {
   const boostBtnRef = useRef<HTMLButtonElement | null>(null);
   const boostRingRef = useRef<SVGCircleElement | null>(null);
   const boostBtnLabelRef = useRef<HTMLSpanElement | null>(null);
-
-  // Direct DOM refs for 60–120Hz touch steering visuals without React re-renders
-  const steerZoneRef = useRef<HTMLDivElement | null>(null);
-  const steerWidgetRef = useRef<HTMLDivElement | null>(null);
-  const steerKnobRef = useRef<HTMLDivElement | null>(null);
 
   // Live gameplay refs accessed by input/RAF handlers
   const playerIdRef = useRef<string | null>(null);
@@ -99,15 +92,6 @@ export function App() {
 
   const resetSteerControl = useCallback(() => {
     activeSteerPointerRef.current = null;
-    if (steerWidgetRef.current) {
-      steerWidgetRef.current.dataset.active = 'false';
-      steerWidgetRef.current.style.left = '';
-      steerWidgetRef.current.style.top = '';
-      steerWidgetRef.current.style.bottom = '';
-    }
-    if (steerKnobRef.current) {
-      steerKnobRef.current.style.transform = 'translate3d(0px, 0px, 0px)';
-    }
   }, []);
 
   const resetClientRoomState = useCallback(() => {
@@ -565,25 +549,7 @@ export function App() {
     activeSteerPointerRef.current = {
       id: e.pointerId,
       lastX: e.clientX,
-      visualOffset: 0,
     };
-
-    const widget = steerWidgetRef.current;
-    const zone = steerZoneRef.current;
-    if (widget && zone) {
-      widget.dataset.active = 'true';
-      const rect = zone.getBoundingClientRect();
-      const halfW = 76;
-      const halfH = 28;
-      const clampedX = Math.max(halfW + 12, Math.min(rect.width - halfW - 12, e.clientX - rect.left));
-      const clampedY = Math.max(halfH + 16, Math.min(rect.height - halfH - 16, e.clientY - rect.top));
-      widget.style.left = `${(clampedX - halfW).toFixed(1)}px`;
-      widget.style.top = `${(clampedY - halfH).toFixed(1)}px`;
-      widget.style.bottom = 'auto';
-    }
-    if (steerKnobRef.current) {
-      steerKnobRef.current.style.transform = 'translate3d(0px, 0px, 0px)';
-    }
   };
 
   const handleSteerPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -593,14 +559,6 @@ export function App() {
     const stepDx = e.clientX - active.lastX;
     if (stepDx === 0) return;
     active.lastX = e.clientX;
-
-    active.visualOffset = Math.max(
-      -STEER_TRACK_OFFSET_PX,
-      Math.min(STEER_TRACK_OFFSET_PX, active.visualOffset + stepDx),
-    );
-    if (steerKnobRef.current) {
-      steerKnobRef.current.style.transform = `translate3d(${active.visualOffset.toFixed(1)}px, 0px, 0px)`;
-    }
 
     if (roomPhaseRef.current === 'playing' && localAliveRef.current) {
       localYawRef.current = normalizeAngle(localYawRef.current + stepDx * TOUCH_SWIPE_SENSITIVITY);
@@ -758,7 +716,7 @@ export function App() {
                   <div className="controls-hint">
                     <strong>Controls:</strong>{' '}
                     {touchEnabled
-                      ? 'Drag or swipe left thumb to steer • Tap bolt button on right to boost'
+                      ? 'Swipe anywhere to steer • Tap bolt button to boost'
                       : 'Move mouse to steer • Left Click (or Space) to boost'}
                   </div>
 
@@ -962,31 +920,17 @@ export function App() {
             </div>
           )}
 
-          {/* Mobile Multi-Touch Controls: Left Swipe-to-Steer Zone + Right Boost Button */}
+          {/* Mobile Multi-Touch Controls: Full-Screen Swipe-to-Steer + Boost Button */}
           {showTurboBar && touchEnabled && (
             <>
               <div
-                ref={steerZoneRef}
                 className="touch-steer-zone"
                 onPointerDown={handleSteerPointerDown}
                 onPointerMove={handleSteerPointerMove}
                 onPointerUp={handleSteerPointerEnd}
                 onPointerCancel={handleSteerPointerEnd}
                 onLostPointerCapture={handleSteerPointerEnd}
-              >
-                <div ref={steerWidgetRef} className="touch-steer-widget" data-active="false">
-                  <span className="steer-arrow" aria-hidden="true">
-                    ‹
-                  </span>
-                  <div className="touch-steer-track">
-                    <div className="touch-steer-rail" />
-                    <div ref={steerKnobRef} className="touch-steer-knob" />
-                  </div>
-                  <span className="steer-arrow" aria-hidden="true">
-                    ›
-                  </span>
-                </div>
-              </div>
+              />
 
               <button
                 ref={boostBtnRef}
