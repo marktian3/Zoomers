@@ -273,16 +273,19 @@ export function App() {
     [requestLock],
   );
 
-  // Auto-enable touch controls on coarse-pointer changes or first real touch contact
+  // Auto-switch between touch and mouse/keyboard based on native device pointer input
   useEffect(() => {
     const media = window.matchMedia?.('(pointer: coarse)');
     const onMediaChange = (ev: MediaQueryListEvent) => {
-      if (ev.matches) setTouchEnabled(true);
+      setTouchEnabled(ev.matches);
     };
     const onWindowPointerDown = (ev: PointerEvent) => {
       if (ev.pointerType === 'touch' && !touchEnabledRef.current) {
         setTouchEnabled(true);
         releaseLock();
+      } else if (ev.pointerType === 'mouse' && touchEnabledRef.current && !media?.matches) {
+        setTouchEnabled(false);
+        resetSteerControl();
       }
     };
 
@@ -292,7 +295,7 @@ export function App() {
       media?.removeEventListener?.('change', onMediaChange);
       window.removeEventListener('pointerdown', onWindowPointerDown);
     };
-  }, [releaseLock]);
+  }, [releaseLock, resetSteerControl]);
 
   // Initialize Three.js ArenaScene
   useEffect(() => {
@@ -1215,25 +1218,6 @@ export function App() {
                 </div>
               </>
             )}
-
-            <div className="setting-toggle-row">
-              <div>
-                <div className="setting-toggle-title">Touch Controls</div>
-                <div className="setting-toggle-sub">Full-screen swipe &amp; on-screen boost</div>
-              </div>
-              <button
-                type="button"
-                className={`pill pill-btn ${touchEnabled ? 'is-active' : ''}`}
-                onClick={() => {
-                  const next = !touchEnabled;
-                  setTouchEnabled(next);
-                  if (next) releaseLock();
-                  else resetSteerControl();
-                }}
-              >
-                {touchEnabled ? 'On' : 'Off'}
-              </button>
-            </div>
 
             <div className="settings-actions">
               <button type="button" className="btn-primary" onClick={() => closeSettings(true)}>
