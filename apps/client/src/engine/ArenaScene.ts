@@ -39,6 +39,7 @@ interface VisualCycle {
   errX: number;
   errZ: number;
   errHeading: number;
+  errTimeMs: number;
   // Latest authoritative server snapshot for kinematic dead-reckoning
   snapX: number;
   snapZ: number;
@@ -188,6 +189,9 @@ export class ArenaScene {
       if (this.deathTimestampMs > 0) {
         this.deathTimestampMs += pauseDurationMs;
       }
+      for (const c of this.cycles.values()) {
+        c.errTimeMs += pauseDurationMs;
+      }
       this.hasServerClockSync = false;
       this.lastFrameMs = nowMs;
     }
@@ -227,8 +231,8 @@ export class ArenaScene {
       this.serverClockOffsetMs = sampleOffset;
       this.hasServerClockSync = true;
     } else if (sampleOffset > this.serverClockOffsetMs) {
-      // Un-delayed packet establishes tighter upper bound on server clock offset
-      this.serverClockOffsetMs = sampleOffset;
+      // Smoothly converge toward tighter upper bound so single fast packets don't step-jump projection
+      this.serverClockOffsetMs += (sampleOffset - this.serverClockOffsetMs) * 0.25;
     } else {
       // Gently track slow clock drift or baseline latency shifts without reacting to single-packet jitter
       this.serverClockOffsetMs += (sampleOffset - this.serverClockOffsetMs) * 0.01;
@@ -348,9 +352,20 @@ export class ArenaScene {
       this.scene.add(visual.group);
     }
 
-    const prevX = visual.x;
-    const prevZ = visual.z;
-    const prevHeading = visual.heading;
+    // Evaluate the cycle's continuous visual pose at `clientNowMs` BEFORE updating snapshot fields,
+    // so mid-frame packet arrivals never compare a stale `lastFrameMs` position against `clientNowMs`.
+    let prevAtPacketX = visual.x;
+    let prevAtPacketZ = visual.z;
+    let prevAtPacketHeading = visual.heading;
+    if (!immediate && !isNew && visual.alive && state.alive) {
+      const dtErr = Math.max(0, Math.min((clientNowMs - visual.errTimeMs) / 1000, 0.05));
+      const oldProj = this.projectCycleKinematics(visual, clientNowMs);
+      prevAtPacketX = oldProj.x + visual.errX * Math.exp(-dtErr * 22);
+      prevAtPacketZ = oldProj.z + visual.errZ * Math.exp(-dtErr * 22);
+      prevAtPacketHeading = normalizeAngle(
+        oldProj.heading + visual.errHeading * Math.exp(-dtErr * 26),
+      );
+    }
 
     visual.snapX = state.x;
     visual.snapZ = state.z;
@@ -370,15 +385,17 @@ export class ArenaScene {
       visual.errX = 0;
       visual.errZ = 0;
       visual.errHeading = 0;
+      visual.errTimeMs = clientNowMs;
     } else {
       const proj = this.projectCycleKinematics(visual, clientNowMs);
-      const errX = prevX - proj.x;
-      const errZ = prevZ - proj.z;
+      const errX = prevAtPacketX - proj.x;
+      const errZ = prevAtPacketZ - proj.z;
       // Absorb small discrepancy into smooth decay offset; snap only if tabbed-out (>4 units off)
       if (errX * errX + errZ * errZ <= 16) {
         visual.errX = errX;
         visual.errZ = errZ;
-        visual.errHeading = shortestAngleDelta(proj.heading, prevHeading);
+        visual.errHeading = shortestAngleDelta(proj.heading, prevAtPacketHeading);
+        visual.errTimeMs = clientNowMs;
       } else {
         visual.x = proj.x;
         visual.z = proj.z;
@@ -386,6 +403,7 @@ export class ArenaScene {
         visual.errX = 0;
         visual.errZ = 0;
         visual.errHeading = 0;
+        visual.errTimeMs = clientNowMs;
       }
     }
 
@@ -468,6 +486,7 @@ export class ArenaScene {
       errX: 0,
       errZ: 0,
       errHeading: 0,
+      errTimeMs: 0,
       snapX: 0,
       snapZ: 0,
       snapHeading: 0,
@@ -680,16 +699,16 @@ export class ArenaScene {
   }
 
   private updateCycles(dt: number, nowMs: number): void {
-    const posErrDecay = Math.exp(-dt * 22);
-    const rotErrDecay = Math.exp(-dt * 26);
     const bankBlend = 1 - Math.exp(-dt * 18);
 
     for (const c of this.cycles.values()) {
       if (!c.alive) continue;
 
-      c.errX *= posErrDecay;
-      c.errZ *= posErrDecay;
-      c.errHeading *= rotErrDecay;
+      const dtErr = Math.max(0, Math.min((nowMs - c.errTimeMs) / 1000, 0.05));
+      c.errX *= Math.exp(-dtErr * 22);
+      c.errZ *= Math.exp(-dtErr * 22);
+      c.errHeading *= Math.exp(-dtErr * 26);
+      c.errTimeMs = nowMs;
 
       const proj = this.projectCycleKinematics(c, nowMs);
       const prevHeading = c.heading;

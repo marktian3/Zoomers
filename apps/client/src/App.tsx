@@ -273,7 +273,16 @@ export function App() {
     const canvas = canvasRef.current;
     if (!canvas) return;
     if (document.pointerLockElement !== canvas) {
-      canvas.requestPointerLock?.();
+      try {
+        const maybePromise = canvas.requestPointerLock?.() as unknown;
+        if (maybePromise && typeof (maybePromise as Promise<void>).catch === 'function') {
+          void (maybePromise as Promise<void>).catch(() => {
+            // Ignore browser pointer-lock gesture rejections
+          });
+        }
+      } catch {
+        // Ignore synchronous pointer-lock errors
+      }
     }
   }, []);
 
@@ -709,25 +718,33 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
 
-    // 60Hz input sender + keyboard steering integrator
-    let lastTime = performance.now();
-    const intervalId = window.setInterval(() => {
-      const now = performance.now();
-      const dt = Math.min((now - lastTime) / 1000, 0.05);
-      lastTime = now;
+    // Integrate keyboard (A/D) steering at native display refresh rate (e.g. 120Hz ProMotion)
+    // so camera and cycle yaw never step-stutter against 60Hz setInterval ticks
+    let lastRafTime = performance.now();
+    let steerRafId = 0;
+    const stepKeyboardSteer = (now: number) => {
+      steerRafId = window.requestAnimationFrame(stepKeyboardSteer);
+      const dt = Math.min((now - lastRafTime) / 1000, 0.05);
+      lastRafTime = now;
 
-      if (roomPhaseRef.current !== 'playing' || !localAliveRef.current) {
-        pendingBoostRef.current = false;
+      if (roomPhaseRef.current !== 'playing' || !localAliveRef.current || settingsOpenRef.current) {
         return;
       }
-
-      const keyTurn = settingsOpenRef.current
-        ? 0
-        : (keysHeldRef.current.right ? 1 : 0) - (keysHeldRef.current.left ? 1 : 0);
+      const keyTurn =
+        (keysHeldRef.current.right ? 1 : 0) - (keysHeldRef.current.left ? 1 : 0);
       if (keyTurn !== 0) {
         const turnSpeed = BASE_KEYBOARD_TURN_SPEED * settingsRef.current.keyTurnScale;
         localYawRef.current = normalizeAngle(localYawRef.current + keyTurn * turnSpeed * dt);
         sceneRef.current?.setLocalYaw(localYawRef.current);
+      }
+    };
+    steerRafId = window.requestAnimationFrame(stepKeyboardSteer);
+
+    // 60Hz authoritative network input sender
+    const intervalId = window.setInterval(() => {
+      if (roomPhaseRef.current !== 'playing' || !localAliveRef.current) {
+        pendingBoostRef.current = false;
+        return;
       }
 
       const boostPressed = pendingBoostRef.current;
@@ -746,6 +763,7 @@ export function App() {
       window.removeEventListener('mousedown', onMouseDown);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.cancelAnimationFrame(steerRafId);
       window.clearInterval(intervalId);
     };
   }, [requestLock, openSettings, sendMessage]);

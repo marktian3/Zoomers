@@ -46,12 +46,18 @@ export class AudioEngine {
   private boostAirFilter: BiquadFilterNode | null = null;
   private boostAirGain: GainNode | null = null;
 
+  // Persistent trail pulse voice (zero node allocations or graph lock mutations every 268ms)
+  private pulseOsc: OscillatorNode | null = null;
+  private pulseFilter: BiquadFilterNode | null = null;
+  private pulseGain: GainNode | null = null;
+
   private volume = 0.8;
   private trailPulseEnabled = true;
   private paused = false;
   private tabHidden = false;
   private driving = false;
   private boosting = false;
+  private unlockListenersAttached = false;
   private disposed = false;
 
   private readonly handleUnlockGesture: () => void;
@@ -69,11 +75,25 @@ export class AudioEngine {
     };
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('pointerdown', this.handleUnlockGesture, { passive: true });
-      window.addEventListener('keydown', this.handleUnlockGesture, { passive: true });
-      window.addEventListener('touchstart', this.handleUnlockGesture, { passive: true });
+      this.attachUnlockListeners();
       document.addEventListener('visibilitychange', this.handleVisibilityChange);
     }
+  }
+
+  private attachUnlockListeners(): void {
+    if (this.unlockListenersAttached || typeof window === 'undefined') return;
+    this.unlockListenersAttached = true;
+    window.addEventListener('pointerdown', this.handleUnlockGesture, { passive: true });
+    window.addEventListener('keydown', this.handleUnlockGesture, { passive: true });
+    window.addEventListener('touchstart', this.handleUnlockGesture, { passive: true });
+  }
+
+  private detachUnlockListeners(): void {
+    if (!this.unlockListenersAttached || typeof window === 'undefined') return;
+    this.unlockListenersAttached = false;
+    window.removeEventListener('pointerdown', this.handleUnlockGesture);
+    window.removeEventListener('keydown', this.handleUnlockGesture);
+    window.removeEventListener('touchstart', this.handleUnlockGesture);
   }
 
   /**
@@ -84,10 +104,22 @@ export class AudioEngine {
     if (!this.ctx) {
       this.initGraph();
     }
-    if (this.ctx && (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted')) {
-      void this.ctx.resume().catch(() => {
-        // Ignore if browser still awaits an eligible user gesture
-      });
+    if (!this.ctx) return;
+    if (this.ctx.state === 'running') {
+      this.detachUnlockListeners();
+      return;
+    }
+    if (this.ctx.state === 'suspended' || (this.ctx.state as string) === 'interrupted') {
+      void this.ctx
+        .resume()
+        .then(() => {
+          if (this.ctx?.state === 'running') {
+            this.detachUnlockListeners();
+          }
+        })
+        .catch(() => {
+          // Ignore if browser still awaits an eligible user gesture
+        });
     }
   }
 
@@ -306,42 +338,31 @@ export class AudioEngine {
 
   /**
    * Subtle ~112-BPM muted sub/felt pulse as the local cycle lays each barrier panel.
+   * Uses a persistent pre-allocated oscillator + filter + envelope so 268ms triggers
+   * perform zero node allocations, zero graph-lock connect/disconnects, and zero GC.
    */
   playTrailPulse(isBoosting: boolean): void {
     if (!this.trailPulseEnabled) return;
     const ctx = this.getActiveContext();
-    if (!ctx || !this.dryBus) return;
+    if (!ctx || !this.pulseOsc || !this.pulseFilter || !this.pulseGain) return;
 
     const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const filter = ctx.createBiquadFilter();
-    const env = ctx.createGain();
-
-    osc.type = 'sine';
     const startFreq = isBoosting ? 108 : 92;
     const endFreq = isBoosting ? 55 : 48;
-    osc.frequency.setValueAtTime(startFreq, now);
-    osc.frequency.exponentialRampToValueAtTime(endFreq, now + 0.058);
-
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(isBoosting ? 260 : 195, now);
-
     const peakGain = isBoosting ? 0.082 : 0.065;
-    env.gain.setValueAtTime(0.0001, now);
-    env.gain.linearRampToValueAtTime(peakGain, now + 0.007);
-    env.gain.exponentialRampToValueAtTime(0.0001, now + 0.068);
 
-    osc.connect(filter);
-    filter.connect(env);
-    env.connect(this.dryBus);
+    this.pulseFilter.frequency.cancelScheduledValues(now);
+    this.pulseFilter.frequency.setValueAtTime(isBoosting ? 260 : 195, now);
 
-    osc.start(now);
-    osc.stop(now + 0.075);
-    osc.onended = () => {
-      osc.disconnect();
-      filter.disconnect();
-      env.disconnect();
-    };
+    this.pulseOsc.frequency.cancelScheduledValues(now);
+    this.pulseOsc.frequency.setValueAtTime(startFreq, now);
+    this.pulseOsc.frequency.exponentialRampToValueAtTime(endFreq, now + 0.058);
+
+    this.pulseGain.gain.cancelScheduledValues(now);
+    this.pulseGain.gain.setValueAtTime(0.0001, now);
+    this.pulseGain.gain.linearRampToValueAtTime(peakGain, now + 0.007);
+    this.pulseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.068);
+    this.pulseGain.gain.setValueAtTime(0, now + 0.072);
   }
 
   /**
@@ -515,10 +536,8 @@ export class AudioEngine {
 
   dispose(): void {
     this.disposed = true;
+    this.detachUnlockListeners();
     if (typeof window !== 'undefined') {
-      window.removeEventListener('pointerdown', this.handleUnlockGesture);
-      window.removeEventListener('keydown', this.handleUnlockGesture);
-      window.removeEventListener('touchstart', this.handleUnlockGesture);
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     }
     if (this.ctx) {
@@ -552,6 +571,14 @@ export class AudioEngine {
     try {
       const ctx = new AudioCtx();
       this.ctx = ctx;
+      ctx.onstatechange = () => {
+        if (this.disposed) return;
+        if (ctx.state === 'running') {
+          this.detachUnlockListeners();
+        } else {
+          this.attachUnlockListeners();
+        }
+      };
 
       const masterGain = ctx.createGain();
       masterGain.gain.value = this.volume * this.volume;
@@ -693,6 +720,27 @@ export class AudioEngine {
       this.boostAirGain = airGain;
     }
 
+    // Persistent sub-pulse voice for barrier trail rhythm (0 allocations during play)
+    const pulseOsc = ctx.createOscillator();
+    pulseOsc.type = 'sine';
+    pulseOsc.frequency.value = 92;
+
+    const pulseFilter = ctx.createBiquadFilter();
+    pulseFilter.type = 'lowpass';
+    pulseFilter.frequency.value = 195;
+
+    const pulseGain = ctx.createGain();
+    pulseGain.gain.value = 0;
+
+    pulseOsc.connect(pulseFilter);
+    pulseFilter.connect(pulseGain);
+    pulseGain.connect(destination);
+    pulseOsc.start();
+
+    this.pulseOsc = pulseOsc;
+    this.pulseFilter = pulseFilter;
+    this.pulseGain = pulseGain;
+
     this.syncDriveNodes();
   }
 
@@ -741,7 +789,7 @@ export class AudioEngine {
   }
 
   private createSeamlessWarmNoiseBuffer(ctx: AudioContext): AudioBuffer {
-    const durationSec = 2.4;
+    const durationSec = 1.0;
     const length = Math.floor(ctx.sampleRate * durationSec);
     const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
     const data = buffer.getChannelData(0);
