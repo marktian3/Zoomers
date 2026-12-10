@@ -44,6 +44,9 @@ const DEFAULT_SETTINGS: ControlSettings = {
 };
 
 const SETTINGS_STORAGE_KEY = 'zoomers.controlSettings';
+const SENSITIVITY_MIN = 0.2;
+const SENSITIVITY_MAX = 1.8;
+const SENSITIVITY_STEP = 0.05;
 const BASE_MOUSE_SENSITIVITY = 0.0032; // rad per pixel of mouse movement at 100%
 const BASE_KEYBOARD_TURN_SPEED = 4.6; // rad per second for A/D or Arrow keys at 100%
 const BASE_TOUCH_SWIPE_SENSITIVITY = 0.018; // rad per pixel of horizontal thumb drag/swipe at 100%
@@ -63,9 +66,9 @@ function readSavedSettings(): ControlSettings {
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<ControlSettings>;
     return {
-      mouseScale: clampSetting(parsed.mouseScale, 0.3, 2.5, 1),
-      keyTurnScale: clampSetting(parsed.keyTurnScale, 0.5, 2.0, 1),
-      swipeScale: clampSetting(parsed.swipeScale, 0.4, 2.4, 1),
+      mouseScale: clampSetting(parsed.mouseScale, SENSITIVITY_MIN, SENSITIVITY_MAX, 1),
+      keyTurnScale: clampSetting(parsed.keyTurnScale, SENSITIVITY_MIN, SENSITIVITY_MAX, 1),
+      swipeScale: clampSetting(parsed.swipeScale, SENSITIVITY_MIN, SENSITIVITY_MAX, 1),
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -146,14 +149,24 @@ export function App() {
   const updateSettings = useCallback((patch: Partial<ControlSettings>) => {
     setSettings((prev) => {
       const next: ControlSettings = {
-        mouseScale: clampSetting(patch.mouseScale ?? prev.mouseScale, 0.3, 2.5, prev.mouseScale),
+        mouseScale: clampSetting(
+          patch.mouseScale ?? prev.mouseScale,
+          SENSITIVITY_MIN,
+          SENSITIVITY_MAX,
+          prev.mouseScale,
+        ),
         keyTurnScale: clampSetting(
           patch.keyTurnScale ?? prev.keyTurnScale,
-          0.5,
-          2.0,
+          SENSITIVITY_MIN,
+          SENSITIVITY_MAX,
           prev.keyTurnScale,
         ),
-        swipeScale: clampSetting(patch.swipeScale ?? prev.swipeScale, 0.4, 2.4, prev.swipeScale),
+        swipeScale: clampSetting(
+          patch.swipeScale ?? prev.swipeScale,
+          SENSITIVITY_MIN,
+          SENSITIVITY_MAX,
+          prev.swipeScale,
+        ),
       };
       settingsRef.current = next;
       try {
@@ -1191,9 +1204,9 @@ export function App() {
                   id="swipe-sens"
                   className="setting-slider"
                   type="range"
-                  min={0.4}
-                  max={2.4}
-                  step={0.05}
+                  min={SENSITIVITY_MIN}
+                  max={SENSITIVITY_MAX}
+                  step={SENSITIVITY_STEP}
                   value={settings.swipeScale}
                   onChange={(e) => updateSettings({ swipeScale: Number(e.target.value) })}
                 />
@@ -1209,9 +1222,9 @@ export function App() {
                     id="mouse-sens"
                     className="setting-slider"
                     type="range"
-                    min={0.3}
-                    max={2.5}
-                    step={0.05}
+                    min={SENSITIVITY_MIN}
+                    max={SENSITIVITY_MAX}
+                    step={SENSITIVITY_STEP}
                     value={settings.mouseScale}
                     onChange={(e) => updateSettings({ mouseScale: Number(e.target.value) })}
                   />
@@ -1226,9 +1239,9 @@ export function App() {
                     id="key-sens"
                     className="setting-slider"
                     type="range"
-                    min={0.5}
-                    max={2.0}
-                    step={0.05}
+                    min={SENSITIVITY_MIN}
+                    max={SENSITIVITY_MAX}
+                    step={SENSITIVITY_STEP}
                     value={settings.keyTurnScale}
                     onChange={(e) => updateSettings({ keyTurnScale: Number(e.target.value) })}
                   />
