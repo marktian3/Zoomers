@@ -183,6 +183,7 @@ export function App() {
     setRoundBanner(null);
     setCountdown(null);
     setKillFeed([]);
+    sceneRef.current?.setPaused(false);
     sceneRef.current?.setLocalPlayer(null);
     sceneRef.current?.enterLobbyView();
   }, [resetSteerControl]);
@@ -660,10 +661,24 @@ export function App() {
 
   const currentPlayer = room?.players.find((p) => p.id === playerId) ?? null;
   const inMatch = room !== null && room.phase !== 'lobby';
+  const canPauseSolo =
+    inMatch &&
+    Boolean(currentPlayer?.isHost) &&
+    (room.isSolo || room.players.length === 1) &&
+    (room.phase === 'countdown' || room.phase === 'playing' || room.phase === 'round_over');
   const showTurboBar =
     inMatch && (room.phase === 'countdown' || room.phase === 'playing') && Boolean(currentPlayer?.isAlive);
   const isSpectating =
     inMatch && (room.phase === 'playing' || room.phase === 'round_over') && !currentPlayer?.isAlive;
+
+  // Freeze server simulation & 3D scene while Settings / ESC menu is open in Solo mode
+  useEffect(() => {
+    const shouldPause = settingsOpen && canPauseSolo;
+    sceneRef.current?.setPaused(shouldPause);
+    if (canPauseSolo) {
+      sendMessage({ type: 'set_paused', paused: settingsOpen });
+    }
+  }, [settingsOpen, canPauseSolo, sendMessage]);
 
   // Keep HUD / Boost ring synced when controls mount or switch between desktop & touch
   useEffect(() => {
@@ -1144,7 +1159,9 @@ export function App() {
           <div className="panel settings-panel" role="dialog" aria-modal="true" aria-label="Settings">
             <div className="settings-header">
               <div>
-                <div className="label-small">{inMatch ? 'GAME MENU' : 'PREFERENCES'}</div>
+                <div className="label-small">
+                  {canPauseSolo ? 'GAME PAUSED' : inMatch ? 'GAME MENU' : 'PREFERENCES'}
+                </div>
                 <h2 className="settings-title">Settings</h2>
               </div>
               {hasCustomSensitivity && (

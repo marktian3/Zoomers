@@ -13,6 +13,7 @@ export interface PlayerSummary {
 export interface RoomStateSnapshot {
   code: string;
   isSolo: boolean;
+  isPaused: boolean;
   phase: RoomPhase;
   round: number;
   winsToVictory: number;
@@ -63,6 +64,7 @@ export type ClientMessage =
   | { type: 'join_room'; code: string; playerName: string }
   | { type: 'set_ready'; ready: boolean }
   | { type: 'start_game' }
+  | { type: 'set_paused'; paused: boolean }
   | { type: 'return_to_lobby' }
   | { type: 'leave_room' }
   | { type: 'player_input'; targetYaw: number; boostPressed: boolean }

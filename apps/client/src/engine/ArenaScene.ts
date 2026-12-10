@@ -104,6 +104,8 @@ export class ArenaScene {
   // Monotonic server-to-client clock offset for jitter-free kinematic projection
   private serverClockOffsetMs = 0;
   private hasServerClockSync = false;
+  private paused = false;
+  private pausedAtMs = 0;
 
   private animationFrameId: number | null = null;
   private lastFrameMs = performance.now();
@@ -174,7 +176,24 @@ export class ArenaScene {
     this.localYaw = normalizeAngle(yaw);
   }
 
+  setPaused(paused: boolean): void {
+    if (this.paused === paused) return;
+    const nowMs = performance.now();
+    this.paused = paused;
+    if (paused) {
+      this.pausedAtMs = nowMs;
+    } else {
+      const pauseDurationMs = Math.max(0, nowMs - this.pausedAtMs);
+      if (this.deathTimestampMs > 0) {
+        this.deathTimestampMs += pauseDurationMs;
+      }
+      this.hasServerClockSync = false;
+      this.lastFrameMs = nowMs;
+    }
+  }
+
   enterLobbyView(): void {
+    this.paused = false;
     this.cameraMode = 'lobby';
     this.clearRoundObjects();
   }
@@ -806,9 +825,11 @@ export class ArenaScene {
       const dt = Math.min((nowMs - this.lastFrameMs) / 1000, 0.05);
       this.lastFrameMs = nowMs;
 
-      this.updateCycles(dt, nowMs);
-      this.updateExplosions(dt);
-      this.updateCamera(dt, nowMs);
+      if (!this.paused) {
+        this.updateCycles(dt, nowMs);
+        this.updateExplosions(dt);
+        this.updateCamera(dt, nowMs);
+      }
       this.renderer.render(this.scene, this.camera);
     };
     this.animationFrameId = requestAnimationFrame(render);

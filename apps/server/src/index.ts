@@ -54,6 +54,9 @@ wss.on('connection', (socket, req) => {
       case 'start_game':
         roomManager.startGame(socket);
         break;
+      case 'set_paused':
+        roomManager.setPaused(socket, message.paused);
+        break;
       case 'return_to_lobby':
         roomManager.returnToLobby(socket);
         break;

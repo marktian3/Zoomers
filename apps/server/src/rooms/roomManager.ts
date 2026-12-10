@@ -27,9 +27,17 @@ interface ConnectedPlayer extends PlayerSummary {
   socket: WebSocket;
 }
 
+interface ScheduledTimer {
+  handle: ReturnType<typeof setTimeout> | null;
+  remainingMs: number;
+  startedAtPerfMs: number;
+  fn: () => void;
+}
+
 interface Room {
   code: string;
   isSoloOnly: boolean;
+  isPaused: boolean;
   phase: RoomPhase;
   round: number;
   arenaSize: number;
@@ -38,7 +46,7 @@ interface Room {
   sim: RoundSimulation | null;
   isSoloPractice: boolean;
   tickInterval: ReturnType<typeof setInterval> | null;
-  timers: Set<ReturnType<typeof setTimeout>>;
+  timers: Set<ScheduledTimer>;
   lastTickPerfMs: number;
   simClockMs: number;
 }
@@ -66,6 +74,7 @@ export class RoomManager {
     const room: Room = {
       code,
       isSoloOnly: false,
+      isPaused: false,
       phase: 'lobby',
       round: 0,
       arenaSize: ARENA_VISUAL_SIZE,
@@ -108,6 +117,7 @@ export class RoomManager {
     const room: Room = {
       code,
       isSoloOnly: true,
+      isPaused: false,
       phase: 'lobby',
       round: 0,
       arenaSize: ARENA_VISUAL_SIZE,
@@ -173,6 +183,11 @@ export class RoomManager {
     room.players.set(playerId, player);
     this.socketMembership.set(socket, { roomCode: code, playerId });
 
+    // Auto-resume if host had paused a 1-player lobby test drive before a friend joined
+    if (room.isPaused) {
+      this.setRoomPaused(room, false);
+    }
+
     const snapshot = this.toSnapshot(room);
     this.send(socket, {
       type: 'room_joined',
@@ -220,6 +235,7 @@ export class RoomManager {
     }
 
     this.clearRoomTimers(room);
+    room.isPaused = false;
     room.round = 0;
     room.winnerIds = [];
     for (const p of room.players.values()) {
@@ -230,12 +246,27 @@ export class RoomManager {
     this.startNextRound(room);
   }
 
+  setPaused(socket: WebSocket, paused: boolean): void {
+    const ctx = this.getContext(socket);
+    if (!ctx) return;
+
+    const { room, player } = ctx;
+    const canPause =
+      player.isHost &&
+      (room.isSoloOnly || (room.isSoloPractice && room.players.size === 1)) &&
+      (room.phase === 'countdown' || room.phase === 'playing' || room.phase === 'round_over');
+    if (!canPause) return;
+
+    this.setRoomPaused(room, Boolean(paused));
+  }
+
   returnToLobby(socket: WebSocket): void {
     const ctx = this.getContext(socket);
     if (!ctx || !ctx.player.isHost) return;
 
     const { room } = ctx;
     this.clearRoomTimers(room);
+    room.isPaused = false;
     room.phase = 'lobby';
     room.sim = null;
     room.round = 0;
@@ -254,7 +285,7 @@ export class RoomManager {
     if (!ctx) return;
 
     const { room, player } = ctx;
-    if (room.phase !== 'playing' || !room.sim) return;
+    if (room.phase !== 'playing' || room.isPaused || !room.sim) return;
     if (!Number.isFinite(targetYaw)) return;
 
     const cycle = room.sim.cycles.get(player.id);
@@ -364,9 +395,11 @@ export class RoomManager {
       this.broadcast(room, { type: 'countdown_tick', value: 'GO' });
       this.broadcast(room, { type: 'room_updated', room: this.toSnapshot(room) });
 
-      room.tickInterval = setInterval(() => {
-        this.tickRoom(room);
-      }, SERVER_TICK_MS);
+      if (!room.isPaused) {
+        room.tickInterval = setInterval(() => {
+          this.tickRoom(room);
+        }, SERVER_TICK_MS);
+      }
     });
   }
 
@@ -494,11 +527,69 @@ export class RoomManager {
   }
 
   private schedule(room: Room, delayMs: number, fn: () => void): void {
-    const timer = setTimeout(() => {
-      room.timers.delete(timer);
-      fn();
-    }, delayMs);
-    room.timers.add(timer);
+    const entry: ScheduledTimer = {
+      handle: null,
+      remainingMs: Math.max(0, delayMs),
+      startedAtPerfMs: performance.now(),
+      fn: () => {
+        room.timers.delete(entry);
+        fn();
+      },
+    };
+    if (!room.isPaused) {
+      entry.handle = setTimeout(entry.fn, entry.remainingMs);
+    }
+    room.timers.add(entry);
+  }
+
+  private setRoomPaused(room: Room, paused: boolean): void {
+    if (room.isPaused === paused) return;
+    const nowPerf = performance.now();
+    room.isPaused = paused;
+
+    if (paused) {
+      this.stopTickLoop(room);
+      for (const entry of room.timers) {
+        if (entry.handle !== null) {
+          clearTimeout(entry.handle);
+          entry.handle = null;
+          entry.remainingMs = Math.max(1, entry.remainingMs - (nowPerf - entry.startedAtPerfMs));
+        }
+      }
+      if (room.phase === 'playing' && room.sim) {
+        this.broadcast(room, {
+          type: 'game_state',
+          snapshot: {
+            serverTime: room.simClockMs,
+            round: room.round,
+            cycles: Array.from(room.sim.cycles.values(), serializeCycleState),
+          },
+        });
+      }
+    } else {
+      for (const entry of room.timers) {
+        if (entry.handle === null) {
+          entry.startedAtPerfMs = nowPerf;
+          entry.handle = setTimeout(entry.fn, entry.remainingMs);
+        }
+      }
+      if (room.phase === 'playing' && room.sim) {
+        room.lastTickPerfMs = nowPerf;
+        this.broadcast(room, {
+          type: 'game_state',
+          snapshot: {
+            serverTime: room.simClockMs,
+            round: room.round,
+            cycles: Array.from(room.sim.cycles.values(), serializeCycleState),
+          },
+        });
+        room.tickInterval = setInterval(() => {
+          this.tickRoom(room);
+        }, SERVER_TICK_MS);
+      }
+    }
+
+    this.broadcast(room, { type: 'room_updated', room: this.toSnapshot(room) });
   }
 
   private stopTickLoop(room: Room): void {
@@ -510,8 +601,11 @@ export class RoomManager {
 
   private clearRoomTimers(room: Room): void {
     this.stopTickLoop(room);
-    for (const timer of room.timers) {
-      clearTimeout(timer);
+    for (const entry of room.timers) {
+      if (entry.handle !== null) {
+        clearTimeout(entry.handle);
+        entry.handle = null;
+      }
     }
     room.timers.clear();
   }
@@ -554,6 +648,7 @@ export class RoomManager {
     return {
       code: room.code,
       isSolo: room.isSoloOnly,
+      isPaused: room.isPaused,
       phase: room.phase,
       round: room.round,
       winsToVictory: WINS_TO_VICTORY,
