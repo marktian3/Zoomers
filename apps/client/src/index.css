@@ -784,7 +784,29 @@ button:disabled {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
+}
+
+.settings-section-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 24px;
+  margin-bottom: 10px;
+}
+
+.settings-section-label {
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #7da2c8;
+}
+
+.settings-divider {
+  height: 1px;
+  margin: 16px 0 14px;
+  background: linear-gradient(90deg, rgba(0, 240, 255, 0.22), rgba(130, 175, 230, 0.08));
 }
 
 .settings-title {
@@ -860,6 +882,78 @@ button:disabled {
   border: 2px solid #eefcff;
   box-shadow: 0 0 12px rgba(0, 240, 255, 0.65);
   cursor: pointer;
+}
+
+.setting-toggle-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0 2px;
+  transition: opacity 150ms ease;
+}
+
+.setting-toggle-row.is-muted {
+  opacity: 0.5;
+}
+
+.setting-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.setting-toggle-title {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: #cfe4fb;
+}
+
+.setting-toggle-sub {
+  font-size: 0.73rem;
+  color: #7c9bbd;
+}
+
+.toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 64px;
+  padding: 5px 11px 5px 8px;
+  border-radius: 999px;
+  background: rgba(13, 25, 48, 0.9);
+  border: 1px solid rgba(130, 175, 230, 0.3);
+  color: #8ba8c7;
+  font-size: 0.76rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.toggle-pill.is-on {
+  background: rgba(0, 224, 255, 0.14);
+  border-color: rgba(0, 240, 255, 0.55);
+  color: #bff8ff;
+  box-shadow: 0 0 14px rgba(0, 240, 255, 0.18);
+}
+
+.toggle-pill-knob {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #5b7898;
+  transition: background 140ms ease, box-shadow 140ms ease;
+}
+
+.toggle-pill.is-on .toggle-pill-knob {
+  background: #00f0ff;
+  box-shadow: 0 0 8px #00f0ff;
+}
+
+.toggle-pill-text {
+  font-variant-numeric: tabular-nums;
 }
 
 .settings-actions {

@@ -18,6 +18,7 @@ import {
   type ServerMessage,
 } from '@zoomers/shared';
 import { ArenaScene } from './engine/ArenaScene';
+import { AudioEngine } from './engine/AudioEngine';
 
 type ConnectionState = 'connecting' | 'connected' | 'disconnected';
 
@@ -35,12 +36,16 @@ interface ControlSettings {
   mouseScale: number;
   keyTurnScale: number;
   swipeScale: number;
+  soundVolume: number;
+  trailPulse: boolean;
 }
 
 const DEFAULT_SETTINGS: ControlSettings = {
   mouseScale: 1,
   keyTurnScale: 1,
   swipeScale: 1,
+  soundVolume: 0.8,
+  trailPulse: true,
 };
 
 const SETTINGS_STORAGE_KEY = 'zoomers.controlSettings';
@@ -69,6 +74,9 @@ function readSavedSettings(): ControlSettings {
       mouseScale: clampSetting(parsed.mouseScale, SENSITIVITY_MIN, SENSITIVITY_MAX, 1),
       keyTurnScale: clampSetting(parsed.keyTurnScale, SENSITIVITY_MIN, SENSITIVITY_MAX, 1),
       swipeScale: clampSetting(parsed.swipeScale, SENSITIVITY_MIN, SENSITIVITY_MAX, 1),
+      soundVolume: clampSetting(parsed.soundVolume, 0, 1, DEFAULT_SETTINGS.soundVolume),
+      trailPulse:
+        typeof parsed.trailPulse === 'boolean' ? parsed.trailPulse : DEFAULT_SETTINGS.trailPulse,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -96,6 +104,7 @@ function getWsUrl(): string {
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sceneRef = useRef<ArenaScene | null>(null);
+  const audioRef = useRef<AudioEngine | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
 
   // Direct DOM refs for 60Hz HUD updates without triggering React re-renders
@@ -167,6 +176,14 @@ export function App() {
           SENSITIVITY_MAX,
           prev.swipeScale,
         ),
+        soundVolume: clampSetting(
+          patch.soundVolume ?? prev.soundVolume,
+          0,
+          1,
+          prev.soundVolume,
+        ),
+        trailPulse:
+          typeof patch.trailPulse === 'boolean' ? patch.trailPulse : prev.trailPulse,
       };
       settingsRef.current = next;
       try {
@@ -199,6 +216,8 @@ export function App() {
     sceneRef.current?.setPaused(false);
     sceneRef.current?.setLocalPlayer(null);
     sceneRef.current?.enterLobbyView();
+    audioRef.current?.setPaused(false);
+    audioRef.current?.setDriveState(false, false);
   }, [resetSteerControl]);
 
   const sendMessage = useCallback((message: ClientMessage) => {
@@ -311,16 +330,34 @@ export function App() {
     };
   }, [releaseLock, resetSteerControl]);
 
-  // Initialize Three.js ArenaScene
+  // Initialize Three.js ArenaScene and Web Audio dark-synth engine
   useEffect(() => {
-    if (!canvasRef.current) return;
+    const audio = new AudioEngine();
+    audio.setVolume(settingsRef.current.soundVolume);
+    audio.setTrailPulseEnabled(settingsRef.current.trailPulse);
+    audioRef.current = audio;
+
+    if (!canvasRef.current) {
+      return () => {
+        audio.dispose();
+        audioRef.current = null;
+      };
+    }
     const arenaScene = new ArenaScene(canvasRef.current);
     sceneRef.current = arenaScene;
     return () => {
       arenaScene.dispose();
       sceneRef.current = null;
+      audio.dispose();
+      audioRef.current = null;
     };
   }, []);
+
+  // Sync audio preferences whenever volume or trail pulse toggle changes
+  useEffect(() => {
+    audioRef.current?.setVolume(settings.soundVolume);
+    audioRef.current?.setTrailPulseEnabled(settings.trailPulse);
+  }, [settings.soundVolume, settings.trailPulse]);
 
   // Sync player color palette into ArenaScene whenever room roster changes
   useEffect(() => {
@@ -337,6 +374,11 @@ export function App() {
 
     if (!me?.isAlive) {
       resetSteerControl();
+      audioRef.current?.setDriveState(false, false);
+    }
+
+    if (room.phase !== 'playing') {
+      audioRef.current?.setDriveState(false, false);
     }
 
     if (room.phase === 'lobby' || room.phase === 'match_over') {
@@ -445,6 +487,7 @@ export function App() {
             const meCycle = message.cycles.find((c) => c.playerId === playerIdRef.current);
             const amAlive = Boolean(meCycle?.alive);
             localAliveRef.current = amAlive;
+            audioRef.current?.setDriveState(false, false);
             if (meCycle) {
               localYawRef.current = meCycle.heading;
               updateTurboHud(meCycle.boostCooldown, meCycle.boosting, meCycle.boostRemaining);
@@ -454,7 +497,11 @@ export function App() {
           }
           case 'countdown_tick': {
             setCountdown(message.value);
+            audioRef.current?.playCountdown(message.value);
             if (message.value === 'GO') {
+              if (localAliveRef.current) {
+                audioRef.current?.setDriveState(true, false);
+              }
               window.setTimeout(() => {
                 setCountdown((prev) => (prev === 'GO' ? null : prev));
               }, 600);
@@ -468,13 +515,31 @@ export function App() {
             );
             const meCycle = message.snapshot.cycles.find((c) => c.playerId === playerIdRef.current);
             if (meCycle) {
+              const prevCooldown = lastBoostStateRef.current.cooldown;
+              const prevBoosting = lastBoostStateRef.current.boosting;
               localAliveRef.current = meCycle.alive;
               updateTurboHud(meCycle.boostCooldown, meCycle.boosting, meCycle.boostRemaining);
+
+              audioRef.current?.setDriveState(meCycle.alive, meCycle.alive && meCycle.boosting);
+              if (meCycle.alive) {
+                if (!prevBoosting && meCycle.boosting) {
+                  audioRef.current?.playBoostActivate();
+                } else if (prevCooldown > 0 && meCycle.boostCooldown <= 0 && !meCycle.boosting) {
+                  audioRef.current?.playBoostReady();
+                }
+              }
             }
             break;
           }
           case 'barriers_spawned': {
             sceneRef.current?.addBarriers(message.barriers);
+            if (
+              localAliveRef.current &&
+              playerIdRef.current !== null &&
+              message.barriers.some((b) => b.ownerId === playerIdRef.current)
+            ) {
+              audioRef.current?.playTrailPulse(lastBoostStateRef.current.boosting);
+            }
             break;
           }
           case 'player_eliminated': {
@@ -483,17 +548,30 @@ export function App() {
             setKillFeed((prev) => [...prev.slice(-3), { id, message: ev.message }]);
             if (ev.victimId === playerIdRef.current) {
               localAliveRef.current = false;
+              audioRef.current?.playElimination({ isLocal: true });
               releaseLock();
               resetSteerControl();
               if (touchEnabledRef.current) {
                 navigator.vibrate?.([35, 25, 45]);
               }
               sceneRef.current?.triggerDeathToSpectate();
+            } else {
+              const spatial = sceneRef.current?.getRelativeAudioPosition(ev.victimId) ?? {
+                pan: 0,
+                distanceNorm: 0.45,
+              };
+              audioRef.current?.playElimination({ isLocal: false, ...spatial });
             }
             break;
           }
           case 'round_ended': {
             resetSteerControl();
+            const isMatchOver = message.matchWinnerIds.length > 0;
+            const myId = playerIdRef.current;
+            const didWin =
+              myId !== null &&
+              (isMatchOver ? message.matchWinnerIds.includes(myId) : message.winnerId === myId);
+            audioRef.current?.playRoundEnd({ didWin, isMatchOver });
             if (message.winnerName) {
               setRoundBanner(`${message.winnerName} wins Round ${message.round}!`);
             } else {
@@ -684,10 +762,11 @@ export function App() {
   const isSpectating =
     inMatch && (room.phase === 'playing' || room.phase === 'round_over') && !currentPlayer?.isAlive;
 
-  // Freeze server simulation & 3D scene while Settings / ESC menu is open in Solo mode
+  // Freeze server simulation, 3D scene, and audio bus while Settings / ESC menu is open in Solo mode
   useEffect(() => {
     const shouldPause = settingsOpen && canPauseSolo;
     sceneRef.current?.setPaused(shouldPause);
+    audioRef.current?.setPaused(shouldPause);
     if (canPauseSolo) {
       sendMessage({ type: 'set_paused', paused: settingsOpen });
     }
@@ -1177,6 +1256,10 @@ export function App() {
                 </div>
                 <h2 className="settings-title">Settings</h2>
               </div>
+            </div>
+
+            <div className="settings-section-row">
+              <span className="settings-section-label">Controls</span>
               {hasCustomSensitivity && (
                 <button
                   type="button"
@@ -1248,6 +1331,54 @@ export function App() {
                 </div>
               </>
             )}
+
+            <div className="settings-divider" />
+
+            <div className="settings-section-row">
+              <span className="settings-section-label">Audio</span>
+            </div>
+
+            <div className="setting-group">
+              <div className="setting-label-row">
+                <label htmlFor="sound-vol">Sound Volume</label>
+                <span className="setting-value">
+                  {settings.soundVolume <= 0 ? 'Muted' : `${Math.round(settings.soundVolume * 100)}%`}
+                </span>
+              </div>
+              <input
+                id="sound-vol"
+                className="setting-slider"
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={settings.soundVolume}
+                onChange={(e) => {
+                  audioRef.current?.unlock();
+                  updateSettings({ soundVolume: Number(e.target.value) });
+                }}
+              />
+            </div>
+
+            <div className={`setting-toggle-row ${settings.soundVolume <= 0 ? 'is-muted' : ''}`}>
+              <div className="setting-toggle-copy">
+                <span className="setting-toggle-title">Trail Pulse</span>
+                <span className="setting-toggle-sub">Subtle rhythm as barriers spawn</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.trailPulse}
+                className={`toggle-pill ${settings.trailPulse ? 'is-on' : ''}`}
+                onClick={() => {
+                  audioRef.current?.unlock();
+                  updateSettings({ trailPulse: !settings.trailPulse });
+                }}
+              >
+                <span className="toggle-pill-knob" />
+                <span className="toggle-pill-text">{settings.trailPulse ? 'On' : 'Off'}</span>
+              </button>
+            </div>
 
             <div className="settings-actions">
               <button type="button" className="btn-primary" onClick={() => closeSettings(true)}>

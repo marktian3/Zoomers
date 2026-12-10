@@ -83,6 +83,7 @@ export class ArenaScene {
   private readonly barrierMesh: THREE.InstancedMesh;
   private readonly barrierDummy = new THREE.Object3D();
   private readonly barrierColorTmp = new THREE.Color();
+  private readonly audioProjTmp = new THREE.Vector3();
   private barrierCount = 0;
   private readonly barrierIds = new Set<number>();
 
@@ -285,6 +286,23 @@ export class ArenaScene {
     this.cameraMode = 'spectate_transition';
     this.deathTimestampMs = performance.now();
     this.transitionStarted = false;
+  }
+
+  getRelativeAudioPosition(playerId: string): { pan: number; distanceNorm: number } {
+    const target = this.cycles.get(playerId);
+    if (!target) {
+      return { pan: 0, distanceNorm: 0.45 };
+    }
+
+    this.audioProjTmp.set(target.x, 0.5, target.z).project(this.camera);
+    const pan = Math.max(-0.75, Math.min(0.75, this.audioProjTmp.x * 0.75));
+
+    const anchor = this.localPlayerId ? this.cycles.get(this.localPlayerId) : null;
+    const refX = anchor && anchor.alive ? anchor.x : 0;
+    const refZ = anchor && anchor.alive ? anchor.z : 0;
+    const dist = Math.hypot(target.x - refX, target.z - refZ);
+    const distanceNorm = Math.max(0, Math.min(1, dist / ARENA_VISUAL_SIZE));
+    return { pan, distanceNorm };
   }
 
   dispose(): void {
