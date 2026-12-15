@@ -508,6 +508,7 @@ export function App() {
             setCountdown(message.value);
             audioRef.current?.playCountdown(message.value);
             if (message.value === 'GO') {
+              roomPhaseRef.current = 'playing';
               if (localAliveRef.current) {
                 audioRef.current?.setDriveState(true, false);
               }
@@ -529,8 +530,9 @@ export function App() {
               localAliveRef.current = meCycle.alive;
               updateTurboHud(meCycle.boostCooldown, meCycle.boosting, meCycle.boostRemaining);
 
-              audioRef.current?.setDriveState(meCycle.alive, meCycle.alive && meCycle.boosting);
-              if (meCycle.alive) {
+              const isDriving = roomPhaseRef.current === 'playing' && meCycle.alive;
+              audioRef.current?.setDriveState(isDriving, isDriving && meCycle.boosting);
+              if (isDriving) {
                 if (!prevBoosting && meCycle.boosting) {
                   audioRef.current?.playBoostActivate();
                 } else if (prevCooldown > 0 && meCycle.boostCooldown <= 0 && !meCycle.boosting) {
@@ -542,13 +544,6 @@ export function App() {
           }
           case 'barriers_spawned': {
             sceneRef.current?.addBarriers(message.barriers);
-            if (
-              localAliveRef.current &&
-              playerIdRef.current !== null &&
-              message.barriers.some((b) => b.ownerId === playerIdRef.current)
-            ) {
-              audioRef.current?.playTrailPulse(lastBoostStateRef.current.boosting);
-            }
             break;
           }
           case 'player_eliminated': {

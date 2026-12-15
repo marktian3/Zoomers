@@ -1,11 +1,18 @@
+import { BARRIER_SPAWN_INTERVAL_GAME_SEC, SIM_SPEED_MULTIPLIER } from '@zoomers/shared';
+
 /**
  * Procedural Web Audio dark-synth sound engine for Zoomers.
  *
  * Design principles:
  * - Zero external audio assets; all DSP runs natively on the browser's C++ audio thread.
- * - Event-driven parameter scheduling (zero per-frame 60Hz AudioParam calls).
- * - Warm, low-fatigue analog palette anchored in A minor / D dorian with dark low-pass
- *   ceilings and soft envelopes (no harsh high transients or arcade bleeps).
+ * - Sample-accurate Web Audio lookahead scheduling:
+ *   - All discrete envelopes are scheduled >= 16ms ahead of `ctx.currentTime` so events
+ *     arriving near the end of a 256-sample (5.33ms) audio quantum never clip their
+ *     fade-in ramp into a 1-sample static click.
+ *   - The ~112-BPM Trail Pulse runs on a sample-accurate lookahead metronome (90ms window)
+ *     using phase-zero sine grains, keeping rhythm immune to network/frame jitter.
+ * - Comfortable hardware buffer headroom (`latencyHint: 0.024`) and automatic background-tab
+ *   context suspension to prevent CoreAudio / embedded-webview buffer underruns.
  */
 
 export interface EliminationSoundParams {
@@ -21,6 +28,12 @@ export interface RoundEndSoundParams {
 
 type AudioContextConstructor = typeof AudioContext;
 
+const TRAIL_PULSE_INTERVAL_SEC = BARRIER_SPAWN_INTERVAL_GAME_SEC / SIM_SPEED_MULTIPLIER; // ~0.267857s
+const ONE_SHOT_LOOKAHEAD_SEC = 0.016; // Guarantees t0 > next hardware render quantum boundary
+const PULSE_SCHEDULER_LOOKAHEAD_SEC = 0.09; // Schedule trail pulses up to 90ms ahead on audio clock
+const PULSE_SCHEDULER_TICK_MS = 35;
+const HARDWARE_LATENCY_HINT_SEC = 0.024; // ~1024-sample buffer at 48kHz prevents webview underruns
+
 function getAudioContextClass(): AudioContextConstructor | null {
   if (typeof window === 'undefined') return null;
   const win = window as Window & { webkitAudioContext?: AudioContextConstructor };
@@ -34,6 +47,7 @@ export class AudioEngine {
   private pauseFilter: BiquadFilterNode | null = null;
   private dryBus: GainNode | null = null;
   private spaceSend: GainNode | null = null;
+  private pulseFilter: BiquadFilterNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
 
   // Persistent local cycle flow hum + boost air nodes (created once, gated via gain)
@@ -46,10 +60,11 @@ export class AudioEngine {
   private boostAirFilter: BiquadFilterNode | null = null;
   private boostAirGain: GainNode | null = null;
 
-  // Persistent trail pulse voice (zero node allocations or graph lock mutations every 268ms)
-  private pulseOsc: OscillatorNode | null = null;
-  private pulseFilter: BiquadFilterNode | null = null;
-  private pulseGain: GainNode | null = null;
+  // Sample-accurate trail pulse lookahead clock state
+  private pulseSchedulerId: number | null = null;
+  private nextPulseAudioTime = 0;
+  private pausedPulseRemainderSec: number | null = null;
+  private suspendTimerId: number | null = null;
 
   private volume = 0.8;
   private trailPulseEnabled = true;
@@ -72,6 +87,17 @@ export class AudioEngine {
       if (typeof document === 'undefined') return;
       this.tabHidden = document.hidden;
       this.syncPauseAndDriveEnvelope();
+
+      if (this.tabHidden) {
+        this.scheduleBackgroundSuspend();
+      } else {
+        this.cancelBackgroundSuspend();
+        if (this.ctx && this.ctx.state === 'suspended' && this.volume > 0) {
+          void this.ctx.resume().catch(() => {
+            // Will resume on next user interaction if browser requires gesture
+          });
+        }
+      }
     };
 
     if (typeof window !== 'undefined') {
@@ -115,6 +141,7 @@ export class AudioEngine {
         .then(() => {
           if (this.ctx?.state === 'running') {
             this.detachUnlockListeners();
+            this.syncPulseScheduler();
           }
         })
         .catch(() => {
@@ -126,36 +153,69 @@ export class AudioEngine {
   setVolume(volume: number): void {
     const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.8));
     this.volume = clamped;
-    if (!this.ctx || !this.masterGain) return;
-
-    const now = this.ctx.currentTime;
-    // Quadratic audio taper so 50% slider feels naturally half as loud
-    const gainValue = clamped * clamped;
-    this.masterGain.gain.setTargetAtTime(gainValue, now, 0.025);
+    if (this.ctx && this.masterGain) {
+      const now = this.ctx.currentTime;
+      // Quadratic audio taper so 50% slider feels naturally half as loud
+      const gainValue = clamped * clamped;
+      this.masterGain.gain.setTargetAtTime(gainValue, now, 0.025);
+    }
+    this.syncPulseScheduler();
   }
 
   setTrailPulseEnabled(enabled: boolean): void {
+    if (this.trailPulseEnabled === enabled) return;
     this.trailPulseEnabled = enabled;
+    if (enabled && this.ctx) {
+      this.nextPulseAudioTime = this.ctx.currentTime + 0.04;
+    }
+    this.syncPulseScheduler();
   }
 
   /**
-   * Smoothly sweeps a master low-pass filter and ducks level when Solo mode pauses.
+   * Smoothly sweeps a master low-pass filter and ducks level when Solo mode pauses,
+   * preserving exact phase remainder until the next trail pulse on resume.
    */
   setPaused(paused: boolean): void {
     if (this.paused === paused) return;
     this.paused = paused;
+
+    if (this.ctx) {
+      if (paused && this.driving) {
+        this.pausedPulseRemainderSec = Math.max(
+          0.03,
+          Math.min(TRAIL_PULSE_INTERVAL_SEC, this.nextPulseAudioTime - this.ctx.currentTime),
+        );
+      } else if (!paused && this.driving && this.pausedPulseRemainderSec !== null) {
+        this.nextPulseAudioTime = this.ctx.currentTime + this.pausedPulseRemainderSec;
+        this.pausedPulseRemainderSec = null;
+      }
+    }
+
     this.syncPauseAndDriveEnvelope();
+    this.syncPulseScheduler();
   }
 
   /**
-   * Updates the continuous local cycle hum and boost overdrive layer.
-   * Only schedules Web Audio transitions when state actually changes (0 per-frame overhead).
+   * Updates the continuous local cycle hum, boost overdrive layer, and lookahead trail-pulse clock.
    */
   setDriveState(driving: boolean, boosting: boolean): void {
     if (this.driving === driving && this.boosting === boosting) return;
+    const wasDriving = this.driving;
     this.driving = driving;
     this.boosting = boosting;
+
+    if (driving && !wasDriving) {
+      this.pausedPulseRemainderSec = null;
+      if (this.ctx) {
+        // First barrier spawns 1 interval (0.2679s) after GO
+        this.nextPulseAudioTime = this.ctx.currentTime + TRAIL_PULSE_INTERVAL_SEC;
+      }
+    } else if (!driving) {
+      this.pausedPulseRemainderSec = null;
+    }
+
     this.syncDriveNodes();
+    this.syncPulseScheduler();
   }
 
   /**
@@ -165,7 +225,7 @@ export class AudioEngine {
     const ctx = this.getActiveContext();
     if (!ctx || !this.dryBus || !this.spaceSend) return;
 
-    const now = ctx.currentTime;
+    const t0 = ctx.currentTime + ONE_SHOT_LOOKAHEAD_SEC;
     if (value === 'GO') {
       // Warm open A2 + E3 + A3 analog swell
       this.triggerWarmTone(ctx, {
@@ -178,7 +238,7 @@ export class AudioEngine {
         cutoffStart: 280,
         cutoffEnd: 520,
         wet: 0.35,
-        startTime: now,
+        startTime: t0,
       });
       this.triggerWarmTone(ctx, {
         freqStart: 164.81,
@@ -191,7 +251,7 @@ export class AudioEngine {
         cutoffStart: 320,
         cutoffEnd: 740,
         wet: 0.45,
-        startTime: now + 0.012,
+        startTime: t0 + 0.012,
       });
       this.triggerWarmTone(ctx, {
         freqStart: 220,
@@ -204,7 +264,7 @@ export class AudioEngine {
         cutoffStart: 360,
         cutoffEnd: 820,
         wet: 0.48,
-        startTime: now + 0.022,
+        startTime: t0 + 0.022,
       });
       return;
     }
@@ -215,24 +275,24 @@ export class AudioEngine {
       freqEnd: 108,
       type: 'sine',
       gain: 0.11,
-      attack: 0.016,
+      attack: 0.018,
       decay: 0.22,
       cutoffStart: 320,
       cutoffEnd: 200,
       wet: 0.25,
-      startTime: now,
+      startTime: t0,
     });
     this.triggerWarmTone(ctx, {
       freqStart: 220,
       freqEnd: 219,
       type: 'triangle',
       gain: 0.065,
-      attack: 0.018,
+      attack: 0.02,
       decay: 0.24,
       cutoffStart: 540,
       cutoffEnd: 260,
       wet: 0.35,
-      startTime: now,
+      startTime: t0,
     });
   }
 
@@ -243,7 +303,7 @@ export class AudioEngine {
     const ctx = this.getActiveContext();
     if (!ctx || !this.dryBus || !this.spaceSend) return;
 
-    const now = ctx.currentTime;
+    const t0 = ctx.currentTime + ONE_SHOT_LOOKAHEAD_SEC;
 
     // Warm sub-bass punch
     this.triggerWarmTone(ctx, {
@@ -251,12 +311,12 @@ export class AudioEngine {
       freqEnd: 49,
       type: 'sine',
       gain: 0.2,
-      attack: 0.012,
+      attack: 0.015,
       decay: 0.36,
       cutoffStart: 260,
       cutoffEnd: 120,
       wet: 0.12,
-      startTime: now,
+      startTime: t0,
     });
 
     // Dark analog synth fifth swell (A2 -> E3)
@@ -271,7 +331,7 @@ export class AudioEngine {
       cutoffStart: 210,
       cutoffEnd: 680,
       wet: 0.42,
-      startTime: now,
+      startTime: t0,
     });
     this.triggerWarmTone(ctx, {
       freqStart: 164.81,
@@ -284,7 +344,7 @@ export class AudioEngine {
       cutoffStart: 240,
       cutoffEnd: 760,
       wet: 0.48,
-      startTime: now + 0.015,
+      startTime: t0 + 0.015,
     });
 
     // Filtered brown-noise air rush (silky, zero white-noise hiss)
@@ -292,11 +352,11 @@ export class AudioEngine {
       freqStart: 190,
       freqEnd: 620,
       q: 1.4,
-      gain: 0.11,
-      attack: 0.04,
+      gain: 0.1,
+      attack: 0.045,
       decay: 0.58,
-      wet: 0.32,
-      startTime: now,
+      wet: 0.3,
+      startTime: t0,
     });
   }
 
@@ -307,7 +367,7 @@ export class AudioEngine {
     const ctx = this.getActiveContext();
     if (!ctx || !this.dryBus || !this.spaceSend) return;
 
-    const now = ctx.currentTime;
+    const t0 = ctx.currentTime + ONE_SHOT_LOOKAHEAD_SEC;
     // Gentle A3 -> E4 warm capacitor lock-in swell beneath a 640Hz ceiling
     this.triggerWarmTone(ctx, {
       freqStart: 220,
@@ -319,7 +379,7 @@ export class AudioEngine {
       cutoffStart: 420,
       cutoffEnd: 540,
       wet: 0.42,
-      startTime: now,
+      startTime: t0,
     });
     this.triggerWarmTone(ctx, {
       freqStart: 329.63,
@@ -332,37 +392,8 @@ export class AudioEngine {
       cutoffStart: 380,
       cutoffEnd: 620,
       wet: 0.5,
-      startTime: now + 0.045,
+      startTime: t0 + 0.045,
     });
-  }
-
-  /**
-   * Subtle ~112-BPM muted sub/felt pulse as the local cycle lays each barrier panel.
-   * Uses a persistent pre-allocated oscillator + filter + envelope so 268ms triggers
-   * perform zero node allocations, zero graph-lock connect/disconnects, and zero GC.
-   */
-  playTrailPulse(isBoosting: boolean): void {
-    if (!this.trailPulseEnabled) return;
-    const ctx = this.getActiveContext();
-    if (!ctx || !this.pulseOsc || !this.pulseFilter || !this.pulseGain) return;
-
-    const now = ctx.currentTime;
-    const startFreq = isBoosting ? 108 : 92;
-    const endFreq = isBoosting ? 55 : 48;
-    const peakGain = isBoosting ? 0.082 : 0.065;
-
-    this.pulseFilter.frequency.cancelScheduledValues(now);
-    this.pulseFilter.frequency.setValueAtTime(isBoosting ? 260 : 195, now);
-
-    this.pulseOsc.frequency.cancelScheduledValues(now);
-    this.pulseOsc.frequency.setValueAtTime(startFreq, now);
-    this.pulseOsc.frequency.exponentialRampToValueAtTime(endFreq, now + 0.058);
-
-    this.pulseGain.gain.cancelScheduledValues(now);
-    this.pulseGain.gain.setValueAtTime(0.0001, now);
-    this.pulseGain.gain.linearRampToValueAtTime(peakGain, now + 0.007);
-    this.pulseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.068);
-    this.pulseGain.gain.setValueAtTime(0, now + 0.072);
   }
 
   /**
@@ -371,26 +402,28 @@ export class AudioEngine {
    * - Opponent crash: softer, distance-attenuated, stereo-panned muffled pulse.
    */
   playElimination({ isLocal, pan = 0, distanceNorm = 0.4 }: EliminationSoundParams): void {
+    if (isLocal) {
+      this.setDriveState(false, false);
+    }
+
     const ctx = this.getActiveContext();
     if (!ctx || !this.dryBus || !this.spaceSend) return;
 
-    const now = ctx.currentTime;
+    const t0 = ctx.currentTime + ONE_SHOT_LOOKAHEAD_SEC;
 
     if (isLocal) {
-      this.setDriveState(false, false);
-
       // Deep sub power-down drop (A2 -> A0)
       this.triggerWarmTone(ctx, {
         freqStart: 104,
         freqEnd: 29,
         type: 'sine',
         gain: 0.24,
-        attack: 0.008,
+        attack: 0.012,
         decay: 0.72,
         cutoffStart: 260,
         cutoffEnd: 80,
         wet: 0.2,
-        startTime: now,
+        startTime: t0,
       });
 
       // Analog tape-stop saw/triangle sweep through closing resonant filter
@@ -400,13 +433,13 @@ export class AudioEngine {
         type: 'sawtooth',
         detuneCents: -6,
         gain: 0.1,
-        attack: 0.015,
+        attack: 0.018,
         decay: 0.68,
         cutoffStart: 680,
         cutoffEnd: 85,
         q: 1.9,
         wet: 0.45,
-        startTime: now,
+        startTime: t0,
       });
 
       // Soft dark air exhale
@@ -414,11 +447,11 @@ export class AudioEngine {
         freqStart: 380,
         freqEnd: 95,
         q: 1.1,
-        gain: 0.1,
-        attack: 0.012,
+        gain: 0.095,
+        attack: 0.016,
         decay: 0.5,
         wet: 0.35,
-        startTime: now,
+        startTime: t0,
       });
       return;
     }
@@ -430,26 +463,26 @@ export class AudioEngine {
       freqEnd: 46,
       type: 'sine',
       gain: 0.13 * attenuation,
-      attack: 0.01,
+      attack: 0.014,
       decay: 0.28,
       cutoffStart: 260,
       cutoffEnd: 110,
       pan,
       wet: 0.32,
-      startTime: now,
+      startTime: t0,
     });
     this.triggerWarmTone(ctx, {
       freqStart: 196,
       freqEnd: 73.42,
       type: 'triangle',
       gain: 0.055 * attenuation,
-      attack: 0.014,
+      attack: 0.016,
       decay: 0.26,
       cutoffStart: 340,
       cutoffEnd: 130,
       pan,
       wet: 0.4,
-      startTime: now,
+      startTime: t0,
     });
   }
 
@@ -457,11 +490,12 @@ export class AudioEngine {
    * Round end & Match Victory warm pad exhale.
    */
   playRoundEnd({ didWin, isMatchOver }: RoundEndSoundParams): void {
+    this.setDriveState(false, false);
+
     const ctx = this.getActiveContext();
     if (!ctx || !this.dryBus || !this.spaceSend) return;
 
-    this.setDriveState(false, false);
-    const now = ctx.currentTime;
+    const t0 = ctx.currentTime + ONE_SHOT_LOOKAHEAD_SEC;
 
     if (isMatchOver) {
       // Warm 3-note analog horizon swell (D3 -> A3 -> E4 + A4 soft top)
@@ -480,7 +514,7 @@ export class AudioEngine {
           cutoffStart: 320,
           cutoffEnd: 780,
           wet: 0.55,
-          startTime: now + idx * 0.105,
+          startTime: t0 + idx * 0.105,
         });
       });
       return;
@@ -501,7 +535,7 @@ export class AudioEngine {
           cutoffStart: 300,
           cutoffEnd: 680,
           wet: 0.5,
-          startTime: now + idx * 0.04,
+          startTime: t0 + idx * 0.04,
         });
       });
     } else {
@@ -516,7 +550,7 @@ export class AudioEngine {
         cutoffStart: 260,
         cutoffEnd: 380,
         wet: 0.45,
-        startTime: now,
+        startTime: t0,
       });
       this.triggerWarmTone(ctx, {
         freqStart: 164.81,
@@ -529,13 +563,15 @@ export class AudioEngine {
         cutoffStart: 280,
         cutoffEnd: 440,
         wet: 0.5,
-        startTime: now + 0.03,
+        startTime: t0 + 0.03,
       });
     }
   }
 
   dispose(): void {
     this.disposed = true;
+    this.stopPulseScheduler();
+    this.cancelBackgroundSuspend();
     this.detachUnlockListeners();
     if (typeof window !== 'undefined') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
@@ -546,6 +582,121 @@ export class AudioEngine {
       });
       this.ctx = null;
     }
+  }
+
+  private scheduleBackgroundSuspend(): void {
+    this.cancelBackgroundSuspend();
+    if (typeof window === 'undefined') return;
+    this.suspendTimerId = window.setTimeout(() => {
+      this.suspendTimerId = null;
+      if (this.tabHidden && this.ctx && this.ctx.state === 'running') {
+        void this.ctx.suspend().catch(() => {
+          // Ignore suspend errors
+        });
+      }
+    }, 180);
+  }
+
+  private cancelBackgroundSuspend(): void {
+    if (this.suspendTimerId !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.suspendTimerId);
+      this.suspendTimerId = null;
+    }
+  }
+
+  private syncPulseScheduler(): void {
+    const shouldRun =
+      !this.disposed &&
+      this.driving &&
+      this.trailPulseEnabled &&
+      this.volume > 0 &&
+      !this.paused &&
+      !this.tabHidden &&
+      this.ctx !== null &&
+      this.ctx.state === 'running';
+
+    if (!shouldRun) {
+      this.stopPulseScheduler();
+      return;
+    }
+
+    if (this.pulseSchedulerId === null && typeof window !== 'undefined') {
+      if (this.ctx && this.nextPulseAudioTime < this.ctx.currentTime + ONE_SHOT_LOOKAHEAD_SEC) {
+        this.nextPulseAudioTime = this.ctx.currentTime + TRAIL_PULSE_INTERVAL_SEC;
+      }
+      this.stepPulseScheduler();
+      this.pulseSchedulerId = window.setInterval(() => {
+        this.stepPulseScheduler();
+      }, PULSE_SCHEDULER_TICK_MS);
+    }
+  }
+
+  private stopPulseScheduler(): void {
+    if (this.pulseSchedulerId !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.pulseSchedulerId);
+      this.pulseSchedulerId = null;
+    }
+  }
+
+  private stepPulseScheduler(): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running' || !this.pulseFilter) {
+      this.stopPulseScheduler();
+      return;
+    }
+
+    const now = ctx.currentTime;
+    // If main thread ever stalled behind scheduled time (e.g. tab wake), resync forward cleanly
+    if (this.nextPulseAudioTime < now + ONE_SHOT_LOOKAHEAD_SEC) {
+      const missed = Math.ceil(
+        (now + ONE_SHOT_LOOKAHEAD_SEC - this.nextPulseAudioTime) / TRAIL_PULSE_INTERVAL_SEC,
+      );
+      this.nextPulseAudioTime += Math.max(1, missed) * TRAIL_PULSE_INTERVAL_SEC;
+    }
+
+    const horizon = now + PULSE_SCHEDULER_LOOKAHEAD_SEC;
+    while (this.nextPulseAudioTime <= horizon) {
+      this.scheduleTrailPulseGrain(ctx, this.nextPulseAudioTime, this.boosting);
+      this.nextPulseAudioTime += TRAIL_PULSE_INTERVAL_SEC;
+    }
+  }
+
+  /**
+   * Schedules a click-free, phase-zero sub/felt pulse strictly in the future (`startTime > currentTime`).
+   * Because each grain starts at phase 0 (`sin(0) === 0`) with its full 12ms attack in the future
+   * and feeds a persistent stationary low-pass filter, mid-quantum step static is impossible.
+   */
+  private scheduleTrailPulseGrain(
+    ctx: AudioContext,
+    startTime: number,
+    isBoosting: boolean,
+  ): void {
+    if (!this.pulseFilter) return;
+
+    const osc = ctx.createOscillator();
+    const env = ctx.createGain();
+
+    osc.type = 'sine';
+    const startFreq = isBoosting ? 108 : 92;
+    const endFreq = isBoosting ? 55 : 48;
+    osc.frequency.setValueAtTime(startFreq, startTime);
+    osc.frequency.exponentialRampToValueAtTime(endFreq, startTime + 0.064);
+
+    const peakGain = isBoosting ? 0.082 : 0.065;
+    env.gain.setValueAtTime(0, startTime);
+    env.gain.linearRampToValueAtTime(peakGain, startTime + 0.012);
+    env.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.078);
+    env.gain.linearRampToValueAtTime(0, startTime + 0.084);
+
+    osc.connect(env);
+    env.connect(this.pulseFilter);
+
+    osc.start(startTime);
+    osc.stop(startTime + 0.088);
+    osc.onended = () => {
+      osc.disconnect();
+      env.disconnect();
+    };
   }
 
   private getActiveContext(): AudioContext | null {
@@ -569,14 +720,23 @@ export class AudioEngine {
     if (!AudioCtx) return;
 
     try {
-      const ctx = new AudioCtx();
+      let ctx: AudioContext;
+      try {
+        ctx = new AudioCtx({ latencyHint: HARDWARE_LATENCY_HINT_SEC });
+      } catch {
+        ctx = new AudioCtx();
+      }
       this.ctx = ctx;
       ctx.onstatechange = () => {
         if (this.disposed) return;
         if (ctx.state === 'running') {
           this.detachUnlockListeners();
+          this.syncPulseScheduler();
         } else {
-          this.attachUnlockListeners();
+          this.stopPulseScheduler();
+          if (!this.tabHidden) {
+            this.attachUnlockListeners();
+          }
         }
       };
 
@@ -592,6 +752,13 @@ export class AudioEngine {
 
       const dryBus = ctx.createGain();
       dryBus.gain.value = 1;
+
+      // Persistent low-pass filter shared by all trail pulse grains
+      const pulseFilter = ctx.createBiquadFilter();
+      pulseFilter.type = 'lowpass';
+      pulseFilter.frequency.value = 195;
+      pulseFilter.Q.value = 0.7;
+      pulseFilter.connect(dryBus);
 
       // Lightweight warm stereo tape-delay space bus (near-zero CPU vs FFT convolution)
       const spaceSend = ctx.createGain();
@@ -639,6 +806,7 @@ export class AudioEngine {
       this.pauseFilter = pauseFilter;
       this.dryBus = dryBus;
       this.spaceSend = spaceSend;
+      this.pulseFilter = pulseFilter;
       this.noiseBuffer = this.createSeamlessWarmNoiseBuffer(ctx);
 
       this.initPersistentDriveNodes(ctx, dryBus);
@@ -720,27 +888,6 @@ export class AudioEngine {
       this.boostAirGain = airGain;
     }
 
-    // Persistent sub-pulse voice for barrier trail rhythm (0 allocations during play)
-    const pulseOsc = ctx.createOscillator();
-    pulseOsc.type = 'sine';
-    pulseOsc.frequency.value = 92;
-
-    const pulseFilter = ctx.createBiquadFilter();
-    pulseFilter.type = 'lowpass';
-    pulseFilter.frequency.value = 195;
-
-    const pulseGain = ctx.createGain();
-    pulseGain.gain.value = 0;
-
-    pulseOsc.connect(pulseFilter);
-    pulseFilter.connect(pulseGain);
-    pulseGain.connect(destination);
-    pulseOsc.start();
-
-    this.pulseOsc = pulseOsc;
-    this.pulseFilter = pulseFilter;
-    this.pulseGain = pulseGain;
-
     this.syncDriveNodes();
   }
 
@@ -763,6 +910,8 @@ export class AudioEngine {
     if (!this.ctx || !this.humGain || !this.humFilter) return;
     const now = this.ctx.currentTime;
     const active = this.driving && !this.paused && !this.tabHidden;
+
+    this.pulseFilter?.frequency.setTargetAtTime(this.boosting ? 260 : 195, now, 0.08);
 
     if (!active) {
       this.humGain.gain.setTargetAtTime(0, now, 0.06);
@@ -833,13 +982,14 @@ export class AudioEngine {
     if (!this.dryBus || !this.spaceSend) return;
 
     const { startTime, attack, decay } = opts;
-    const stopTime = startTime + attack + decay + 0.04;
+    const releaseEnd = startTime + attack + decay;
+    const stopTime = releaseEnd + 0.04;
 
     const osc = ctx.createOscillator();
     osc.type = opts.type;
     osc.frequency.setValueAtTime(Math.max(20, opts.freqStart), startTime);
     if (opts.freqEnd !== opts.freqStart) {
-      osc.frequency.exponentialRampToValueAtTime(Math.max(20, opts.freqEnd), startTime + attack + decay);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, opts.freqEnd), releaseEnd);
     }
     if (opts.detuneCents) {
       osc.detune.setValueAtTime(opts.detuneCents, startTime);
@@ -857,9 +1007,10 @@ export class AudioEngine {
     }
 
     const env = ctx.createGain();
-    env.gain.setValueAtTime(0.0001, startTime);
+    env.gain.setValueAtTime(0, startTime);
     env.gain.linearRampToValueAtTime(opts.gain, startTime + attack);
-    env.gain.exponentialRampToValueAtTime(0.0001, startTime + attack + decay);
+    env.gain.exponentialRampToValueAtTime(0.0001, releaseEnd);
+    env.gain.linearRampToValueAtTime(0, releaseEnd + 0.015);
 
     osc.connect(filter);
     filter.connect(env);
@@ -911,7 +1062,8 @@ export class AudioEngine {
     if (!this.noiseBuffer || !this.dryBus || !this.spaceSend) return;
 
     const { startTime, attack, decay } = opts;
-    const stopTime = startTime + attack + decay + 0.04;
+    const releaseEnd = startTime + attack + decay;
+    const stopTime = releaseEnd + 0.04;
 
     const src = ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
@@ -927,9 +1079,10 @@ export class AudioEngine {
     );
 
     const env = ctx.createGain();
-    env.gain.setValueAtTime(0.0001, startTime);
+    env.gain.setValueAtTime(0, startTime);
     env.gain.linearRampToValueAtTime(opts.gain, startTime + attack);
-    env.gain.exponentialRampToValueAtTime(0.0001, startTime + attack + decay);
+    env.gain.exponentialRampToValueAtTime(0.0001, releaseEnd);
+    env.gain.linearRampToValueAtTime(0, releaseEnd + 0.015);
 
     src.connect(filter);
     filter.connect(env);
