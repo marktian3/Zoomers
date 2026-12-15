@@ -1,18 +1,17 @@
 import { BARRIER_SPAWN_INTERVAL_GAME_SEC, SIM_SPEED_MULTIPLIER } from '@zoomers/shared';
 
 /**
- * Procedural Web Audio dark-synth sound engine for Zoomers.
+ * Procedural Web Audio dark-synth sound engine for Zoomers (Unified LFO Drive Variant).
  *
  * Design principles:
  * - Zero external audio assets; all DSP runs natively on the browser's C++ audio thread.
- * - Sample-accurate Web Audio lookahead scheduling:
- *   - All discrete envelopes are scheduled >= 16ms ahead of `ctx.currentTime` so events
- *     arriving near the end of a 256-sample (5.33ms) audio quantum never clip their
- *     fade-in ramp into a 1-sample static click.
- *   - The ~112-BPM Trail Pulse runs on a sample-accurate lookahead metronome (90ms window)
- *     using phase-zero sine grains, keeping rhythm immune to network/frame jitter.
- * - Comfortable hardware buffer headroom (`latencyHint: 0.024`) and automatic background-tab
- *   context suspension to prevent CoreAudio / embedded-webview buffer underruns.
+ * - Unified cycle drive + trail pulse instrument:
+ *   Instead of spawning separate percussive grains on a JS timer, a persistent 3.7333 Hz
+ *   Low-Frequency Oscillator (shaped via a 3-harmonic raised-cosine-cubed PeriodicWave)
+ *   continuously modulates the main cycle hum's low-pass filter cutoff and sub-bass depth.
+ *   Zero JS timers, zero node allocations while driving, zero phase clashes, zero clicks.
+ * - All discrete event one-shots schedule >= 16ms ahead of `ctx.currentTime` with
+ *   comfortable hardware buffer headroom (`latencyHint: 0.024`).
  */
 
 export interface EliminationSoundParams {
@@ -28,10 +27,8 @@ export interface RoundEndSoundParams {
 
 type AudioContextConstructor = typeof AudioContext;
 
-const TRAIL_PULSE_INTERVAL_SEC = BARRIER_SPAWN_INTERVAL_GAME_SEC / SIM_SPEED_MULTIPLIER; // ~0.267857s
+const TRAIL_PULSE_FREQ_HZ = SIM_SPEED_MULTIPLIER / BARRIER_SPAWN_INTERVAL_GAME_SEC; // 3.733333 Hz (~112 BPM 8th notes)
 const ONE_SHOT_LOOKAHEAD_SEC = 0.016; // Guarantees t0 > next hardware render quantum boundary
-const PULSE_SCHEDULER_LOOKAHEAD_SEC = 0.09; // Schedule trail pulses up to 90ms ahead on audio clock
-const PULSE_SCHEDULER_TICK_MS = 35;
 const HARDWARE_LATENCY_HINT_SEC = 0.024; // ~1024-sample buffer at 48kHz prevents webview underruns
 
 function getAudioContextClass(): AudioContextConstructor | null {
@@ -47,23 +44,23 @@ export class AudioEngine {
   private pauseFilter: BiquadFilterNode | null = null;
   private dryBus: GainNode | null = null;
   private spaceSend: GainNode | null = null;
-  private pulseFilter: BiquadFilterNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
 
-  // Persistent local cycle flow hum + boost air nodes (created once, gated via gain)
+  // Persistent unified local cycle synth + 3.733 Hz LFO pulse modulators
   private humSubOsc: OscillatorNode | null = null;
+  private humSubGain: GainNode | null = null;
   private humTriL: OscillatorNode | null = null;
   private humTriR: OscillatorNode | null = null;
+  private humSawOsc: OscillatorNode | null = null;
   private humFilter: BiquadFilterNode | null = null;
   private humGain: GainNode | null = null;
+  private pulseLfoOsc: OscillatorNode | null = null;
+  private pulseFilterDepth: GainNode | null = null;
+  private pulseSubDepth: GainNode | null = null;
   private boostAirSource: AudioBufferSourceNode | null = null;
   private boostAirFilter: BiquadFilterNode | null = null;
   private boostAirGain: GainNode | null = null;
 
-  // Sample-accurate trail pulse lookahead clock state
-  private pulseSchedulerId: number | null = null;
-  private nextPulseAudioTime = 0;
-  private pausedPulseRemainderSec: number | null = null;
   private suspendTimerId: number | null = null;
 
   private volume = 0.8;
@@ -141,7 +138,6 @@ export class AudioEngine {
         .then(() => {
           if (this.ctx?.state === 'running') {
             this.detachUnlockListeners();
-            this.syncPulseScheduler();
           }
         })
         .catch(() => {
@@ -159,63 +155,31 @@ export class AudioEngine {
       const gainValue = clamped * clamped;
       this.masterGain.gain.setTargetAtTime(gainValue, now, 0.025);
     }
-    this.syncPulseScheduler();
   }
 
   setTrailPulseEnabled(enabled: boolean): void {
     if (this.trailPulseEnabled === enabled) return;
     this.trailPulseEnabled = enabled;
-    if (enabled && this.ctx) {
-      this.nextPulseAudioTime = this.ctx.currentTime + 0.04;
-    }
-    this.syncPulseScheduler();
+    this.syncDriveNodes();
   }
 
   /**
-   * Smoothly sweeps a master low-pass filter and ducks level when Solo mode pauses,
-   * preserving exact phase remainder until the next trail pulse on resume.
+   * Smoothly sweeps a master low-pass filter and ducks level when Solo mode pauses.
    */
   setPaused(paused: boolean): void {
     if (this.paused === paused) return;
     this.paused = paused;
-
-    if (this.ctx) {
-      if (paused && this.driving) {
-        this.pausedPulseRemainderSec = Math.max(
-          0.03,
-          Math.min(TRAIL_PULSE_INTERVAL_SEC, this.nextPulseAudioTime - this.ctx.currentTime),
-        );
-      } else if (!paused && this.driving && this.pausedPulseRemainderSec !== null) {
-        this.nextPulseAudioTime = this.ctx.currentTime + this.pausedPulseRemainderSec;
-        this.pausedPulseRemainderSec = null;
-      }
-    }
-
     this.syncPauseAndDriveEnvelope();
-    this.syncPulseScheduler();
   }
 
   /**
-   * Updates the continuous local cycle hum, boost overdrive layer, and lookahead trail-pulse clock.
+   * Updates the unified local cycle synth + LFO pulse depth and boost overdrive layer.
    */
   setDriveState(driving: boolean, boosting: boolean): void {
     if (this.driving === driving && this.boosting === boosting) return;
-    const wasDriving = this.driving;
     this.driving = driving;
     this.boosting = boosting;
-
-    if (driving && !wasDriving) {
-      this.pausedPulseRemainderSec = null;
-      if (this.ctx) {
-        // First barrier spawns 1 interval (0.2679s) after GO
-        this.nextPulseAudioTime = this.ctx.currentTime + TRAIL_PULSE_INTERVAL_SEC;
-      }
-    } else if (!driving) {
-      this.pausedPulseRemainderSec = null;
-    }
-
     this.syncDriveNodes();
-    this.syncPulseScheduler();
   }
 
   /**
@@ -570,7 +534,6 @@ export class AudioEngine {
 
   dispose(): void {
     this.disposed = true;
-    this.stopPulseScheduler();
     this.cancelBackgroundSuspend();
     this.detachUnlockListeners();
     if (typeof window !== 'undefined') {
@@ -602,101 +565,6 @@ export class AudioEngine {
       window.clearTimeout(this.suspendTimerId);
       this.suspendTimerId = null;
     }
-  }
-
-  private syncPulseScheduler(): void {
-    const shouldRun =
-      !this.disposed &&
-      this.driving &&
-      this.trailPulseEnabled &&
-      this.volume > 0 &&
-      !this.paused &&
-      !this.tabHidden &&
-      this.ctx !== null &&
-      this.ctx.state === 'running';
-
-    if (!shouldRun) {
-      this.stopPulseScheduler();
-      return;
-    }
-
-    if (this.pulseSchedulerId === null && typeof window !== 'undefined') {
-      if (this.ctx && this.nextPulseAudioTime < this.ctx.currentTime + ONE_SHOT_LOOKAHEAD_SEC) {
-        this.nextPulseAudioTime = this.ctx.currentTime + TRAIL_PULSE_INTERVAL_SEC;
-      }
-      this.stepPulseScheduler();
-      this.pulseSchedulerId = window.setInterval(() => {
-        this.stepPulseScheduler();
-      }, PULSE_SCHEDULER_TICK_MS);
-    }
-  }
-
-  private stopPulseScheduler(): void {
-    if (this.pulseSchedulerId !== null && typeof window !== 'undefined') {
-      window.clearInterval(this.pulseSchedulerId);
-      this.pulseSchedulerId = null;
-    }
-  }
-
-  private stepPulseScheduler(): void {
-    const ctx = this.ctx;
-    if (!ctx || ctx.state !== 'running' || !this.pulseFilter) {
-      this.stopPulseScheduler();
-      return;
-    }
-
-    const now = ctx.currentTime;
-    // If main thread ever stalled behind scheduled time (e.g. tab wake), resync forward cleanly
-    if (this.nextPulseAudioTime < now + ONE_SHOT_LOOKAHEAD_SEC) {
-      const missed = Math.ceil(
-        (now + ONE_SHOT_LOOKAHEAD_SEC - this.nextPulseAudioTime) / TRAIL_PULSE_INTERVAL_SEC,
-      );
-      this.nextPulseAudioTime += Math.max(1, missed) * TRAIL_PULSE_INTERVAL_SEC;
-    }
-
-    const horizon = now + PULSE_SCHEDULER_LOOKAHEAD_SEC;
-    while (this.nextPulseAudioTime <= horizon) {
-      this.scheduleTrailPulseGrain(ctx, this.nextPulseAudioTime, this.boosting);
-      this.nextPulseAudioTime += TRAIL_PULSE_INTERVAL_SEC;
-    }
-  }
-
-  /**
-   * Schedules a click-free, phase-zero sub/felt pulse strictly in the future (`startTime > currentTime`).
-   * Because each grain starts at phase 0 (`sin(0) === 0`) with its full 12ms attack in the future
-   * and feeds a persistent stationary low-pass filter, mid-quantum step static is impossible.
-   */
-  private scheduleTrailPulseGrain(
-    ctx: AudioContext,
-    startTime: number,
-    isBoosting: boolean,
-  ): void {
-    if (!this.pulseFilter) return;
-
-    const osc = ctx.createOscillator();
-    const env = ctx.createGain();
-
-    osc.type = 'sine';
-    const startFreq = isBoosting ? 108 : 92;
-    const endFreq = isBoosting ? 55 : 48;
-    osc.frequency.setValueAtTime(startFreq, startTime);
-    osc.frequency.exponentialRampToValueAtTime(endFreq, startTime + 0.064);
-
-    const peakGain = isBoosting ? 0.082 : 0.065;
-    env.gain.setValueAtTime(0, startTime);
-    env.gain.linearRampToValueAtTime(peakGain, startTime + 0.012);
-    env.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.078);
-    env.gain.linearRampToValueAtTime(0, startTime + 0.084);
-
-    osc.connect(env);
-    env.connect(this.pulseFilter);
-
-    osc.start(startTime);
-    osc.stop(startTime + 0.088);
-    osc.onended = () => {
-      osc.disconnect();
-      env.disconnect();
-    };
   }
 
   private getActiveContext(): AudioContext | null {
@@ -731,12 +599,8 @@ export class AudioEngine {
         if (this.disposed) return;
         if (ctx.state === 'running') {
           this.detachUnlockListeners();
-          this.syncPulseScheduler();
-        } else {
-          this.stopPulseScheduler();
-          if (!this.tabHidden) {
-            this.attachUnlockListeners();
-          }
+        } else if (!this.tabHidden) {
+          this.attachUnlockListeners();
         }
       };
 
@@ -752,13 +616,6 @@ export class AudioEngine {
 
       const dryBus = ctx.createGain();
       dryBus.gain.value = 1;
-
-      // Persistent low-pass filter shared by all trail pulse grains
-      const pulseFilter = ctx.createBiquadFilter();
-      pulseFilter.type = 'lowpass';
-      pulseFilter.frequency.value = 195;
-      pulseFilter.Q.value = 0.7;
-      pulseFilter.connect(dryBus);
 
       // Lightweight warm stereo tape-delay space bus (near-zero CPU vs FFT convolution)
       const spaceSend = ctx.createGain();
@@ -806,7 +663,6 @@ export class AudioEngine {
       this.pauseFilter = pauseFilter;
       this.dryBus = dryBus;
       this.spaceSend = spaceSend;
-      this.pulseFilter = pulseFilter;
       this.noiseBuffer = this.createSeamlessWarmNoiseBuffer(ctx);
 
       this.initPersistentDriveNodes(ctx, dryBus);
@@ -815,16 +671,32 @@ export class AudioEngine {
     }
   }
 
+  /**
+   * Builds a smooth, click-free 3-harmonic PeriodicWave representing `((1 - cos(wt)) / 2)^3`
+   * (zero-mean AC component, normalized to unit peak amplitude).
+   * Spends ~65% of each 268ms cycle resting near the warm floor and ~35% blooming smoothly
+   * into a defined analog synth pulse.
+   */
+  private createPulseLfoWave(ctx: AudioContext): PeriodicWave {
+    // Expansion of ((1 - cos(x))/2)^3 = 5/16 - (15/32)cos(x) + (3/16)cos(2x) - (1/32)cos(3x)
+    // Peak AC excursion is +11/16 (= 0.6875); scale by 16/11 so peak positive excursion === +1.0
+    const scale = 16 / 11;
+    const real = new Float32Array([0, (-15 / 32) * scale, (3 / 16) * scale, (-1 / 32) * scale]);
+    const imag = new Float32Array(4);
+    return ctx.createPeriodicWave(real, imag, { disableNormalization: true });
+  }
+
   private initPersistentDriveNodes(ctx: AudioContext, destination: AudioNode): void {
     const humFilter = ctx.createBiquadFilter();
     humFilter.type = 'lowpass';
-    humFilter.frequency.value = 165;
-    humFilter.Q.value = 0.8;
+    humFilter.frequency.value = 160;
+    humFilter.Q.value = 1.25;
 
     const humGain = ctx.createGain();
     humGain.gain.value = 0;
 
-    // A1 (55Hz) deep sub + slightly detuned A2 (110Hz) warm triangle pair
+    // A1 (55Hz) deep sub + A2 (110Hz) detuned triangle pair + subtle A1 warm saw overtones
+    // so filter LFO pulses bloom with rich dark-analog harmonics
     const subOsc = ctx.createOscillator();
     subOsc.type = 'sine';
     subOsc.frequency.value = 55;
@@ -845,12 +717,37 @@ export class AudioEngine {
     const triRGain = ctx.createGain();
     triRGain.gain.value = 0.22;
 
+    const sawOsc = ctx.createOscillator();
+    sawOsc.type = 'sawtooth';
+    sawOsc.frequency.value = 55;
+    const sawGain = ctx.createGain();
+    sawGain.gain.value = 0.14;
+
+    // Continuous 3.7333 Hz (267.86ms) LFO modulating filter cutoff & sub depth natively in C++
+    const pulseLfo = ctx.createOscillator();
+    pulseLfo.setPeriodicWave(this.createPulseLfoWave(ctx));
+    pulseLfo.frequency.value = TRAIL_PULSE_FREQ_HZ;
+
+    const pulseFilterDepth = ctx.createGain();
+    pulseFilterDepth.gain.value = 0;
+
+    const pulseSubDepth = ctx.createGain();
+    pulseSubDepth.gain.value = 0;
+
+    pulseLfo.connect(pulseFilterDepth);
+    pulseFilterDepth.connect(humFilter.frequency);
+
+    pulseLfo.connect(pulseSubDepth);
+    pulseSubDepth.connect(subGain.gain);
+
     subOsc.connect(subGain);
     subGain.connect(humFilter);
     triL.connect(triLGain);
     triLGain.connect(humFilter);
     triR.connect(triRGain);
     triRGain.connect(humFilter);
+    sawOsc.connect(sawGain);
+    sawGain.connect(humFilter);
 
     humFilter.connect(humGain);
     humGain.connect(destination);
@@ -858,12 +755,19 @@ export class AudioEngine {
     subOsc.start();
     triL.start();
     triR.start();
+    sawOsc.start();
+    pulseLfo.start();
 
     this.humSubOsc = subOsc;
+    this.humSubGain = subGain;
     this.humTriL = triL;
     this.humTriR = triR;
+    this.humSawOsc = sawOsc;
     this.humFilter = humFilter;
     this.humGain = humGain;
+    this.pulseLfoOsc = pulseLfo;
+    this.pulseFilterDepth = pulseFilterDepth;
+    this.pulseSubDepth = pulseSubDepth;
 
     if (this.noiseBuffer) {
       const airSource = ctx.createBufferSource();
@@ -911,25 +815,42 @@ export class AudioEngine {
     const now = this.ctx.currentTime;
     const active = this.driving && !this.paused && !this.tabHidden;
 
-    this.pulseFilter?.frequency.setTargetAtTime(this.boosting ? 260 : 195, now, 0.08);
-
     if (!active) {
       this.humGain.gain.setTargetAtTime(0, now, 0.06);
       this.boostAirGain?.gain.setTargetAtTime(0, now, 0.05);
+      this.pulseFilterDepth?.gain.setTargetAtTime(0, now, 0.05);
+      this.pulseSubDepth?.gain.setTargetAtTime(0, now, 0.05);
       return;
     }
 
-    // Meditative warm hum; smoothly lifts and opens low-pass during Turbo Boost
+    // Meditative warm hum; smoothly lifts and opens low-pass during Turbo Boost,
+    // while LFO modulation breathes rhythmically when Trail Pulse is enabled
     const subFreq = this.boosting ? 65.41 : 55; // A1 -> C2 overdrive lift
     const triFreq = this.boosting ? 130.81 : 110;
-    const filterCutoff = this.boosting ? 380 : 165;
-    const targetHumGain = this.boosting ? 0.115 : 0.082;
+    const baseCutoff = this.trailPulseEnabled
+      ? this.boosting
+        ? 315
+        : 155
+      : this.boosting
+        ? 380
+        : 165;
+    const filterPulseDepth = this.trailPulseEnabled ? (this.boosting ? 185 : 135) : 0;
+    const subPulseDepth = this.trailPulseEnabled ? (this.boosting ? 0.36 : 0.32) : 0;
+    const baseSubGain = this.trailPulseEnabled ? 0.68 : 0.62;
+    const targetHumGain = this.boosting ? 0.12 : 0.088;
 
     this.humSubOsc?.frequency.setTargetAtTime(subFreq, now, 0.11);
+    this.humSawOsc?.frequency.setTargetAtTime(subFreq, now, 0.11);
     this.humTriL?.frequency.setTargetAtTime(triFreq, now, 0.11);
     this.humTriR?.frequency.setTargetAtTime(triFreq, now, 0.11);
-    this.humFilter.frequency.setTargetAtTime(filterCutoff, now, 0.1);
+    this.humSubGain?.gain.setTargetAtTime(baseSubGain, now, 0.08);
+    this.humFilter.frequency.setTargetAtTime(baseCutoff, now, 0.09);
+    this.humFilter.Q.setTargetAtTime(this.trailPulseEnabled ? 1.35 : 0.85, now, 0.08);
     this.humGain.gain.setTargetAtTime(targetHumGain, now, 0.08);
+
+    this.pulseFilterDepth?.gain.setTargetAtTime(filterPulseDepth, now, 0.06);
+    this.pulseSubDepth?.gain.setTargetAtTime(subPulseDepth, now, 0.06);
+    void this.pulseLfoOsc;
 
     if (this.boostAirGain && this.boostAirFilter) {
       this.boostAirFilter.frequency.setTargetAtTime(this.boosting ? 340 : 240, now, 0.12);
