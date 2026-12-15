@@ -112,6 +112,9 @@ export function App() {
 
   const settingsTitleId = useId();
   const victoryTitleId = useId();
+  const trailPulseSwitchId = useId();
+  const trailPulseLabelId = useId();
+  const trailPulseDescId = useId();
 
   // Direct DOM refs for 60Hz HUD updates without triggering React re-renders
   const turboFrameRef = useRef<HTMLDivElement | null>(null);
@@ -1497,21 +1500,34 @@ export function App() {
 
         <div className={`setting-toggle-row ${settings.soundVolume <= 0 ? 'is-muted' : ''}`}>
           <div className="setting-toggle-copy">
-            <span className="setting-toggle-title">Trail Pulse</span>
-            <span className="setting-toggle-sub">Subtle rhythm as barriers spawn</span>
+            <label
+              id={trailPulseLabelId}
+              htmlFor={trailPulseSwitchId}
+              className="setting-toggle-title"
+            >
+              Trail Pulse
+            </label>
+            <span id={trailPulseDescId} className="setting-toggle-sub">
+              Subtle rhythm as barriers spawn
+            </span>
           </div>
           <button
+            id={trailPulseSwitchId}
             type="button"
             role="switch"
             aria-checked={settings.trailPulse}
+            aria-labelledby={trailPulseLabelId}
+            aria-describedby={trailPulseDescId}
             className={`toggle-pill ${settings.trailPulse ? 'is-on' : ''}`}
             onClick={() => {
               audioRef.current?.unlock();
               updateSettings({ trailPulse: !settings.trailPulse });
             }}
           >
-            <span className="toggle-pill-knob" />
-            <span className="toggle-pill-text">{settings.trailPulse ? 'On' : 'Off'}</span>
+            <span className="toggle-pill-knob" aria-hidden="true" />
+            <span className="toggle-pill-text" aria-hidden="true">
+              {settings.trailPulse ? 'On' : 'Off'}
+            </span>
           </button>
         </div>
 

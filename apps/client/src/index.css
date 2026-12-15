@@ -935,6 +935,7 @@ button:disabled {
   font-size: 0.86rem;
   font-weight: 600;
   color: #cfe4fb;
+  cursor: pointer;
 }
 
 .setting-toggle-sub {
