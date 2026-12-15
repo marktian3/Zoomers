@@ -123,9 +123,10 @@ body,
 
 .field input:focus-visible,
 .code-input:focus-visible {
-  border-color: #00f0ff;
-  outline: 2px solid #00f0ff;
-  outline-offset: 2px;
+  border-color: #55ffff;
+  outline: 2px solid #55ffff;
+  outline-offset: -1px;
+  box-shadow: 0 0 0 3px rgba(0, 240, 255, 0.22);
 }
 
 .row {
@@ -157,7 +158,7 @@ button:active {
 
 button:focus-visible {
   outline: 2px solid #55ffff;
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 
 button:disabled {
@@ -886,8 +887,29 @@ button:disabled {
 }
 
 .setting-slider:focus-visible {
-  outline: 2px solid #00f0ff;
-  outline-offset: 6px;
+  outline: none;
+  background: rgba(0, 240, 255, 0.38);
+}
+
+.setting-slider:focus-visible::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 3px #060c1c,
+    0 0 0 5px #55ffff,
+    0 0 18px rgba(0, 240, 255, 0.9);
+}
+
+.setting-slider:focus-visible::-moz-range-thumb {
+  box-shadow:
+    0 0 0 3px #060c1c,
+    0 0 0 5px #55ffff,
+    0 0 18px rgba(0, 240, 255, 0.9);
+}
+
+@media (forced-colors: active) {
+  .setting-slider:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 8px;
+  }
 }
 
 .setting-slider::-webkit-slider-thumb {
