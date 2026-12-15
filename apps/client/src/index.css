@@ -121,6 +121,13 @@ body,
   border-color: #00f0ff;
 }
 
+.field input:focus-visible,
+.code-input:focus-visible {
+  border-color: #00f0ff;
+  outline: 2px solid #00f0ff;
+  outline-offset: 2px;
+}
+
 .row {
   display: flex;
   gap: 10px;
@@ -146,6 +153,11 @@ button {
 
 button:active {
   transform: scale(0.98);
+}
+
+button:focus-visible {
+  outline: 2px solid #55ffff;
+  outline-offset: 3px;
 }
 
 button:disabled {
@@ -860,6 +872,11 @@ button:disabled {
   outline: none;
   cursor: pointer;
   touch-action: pan-x;
+}
+
+.setting-slider:focus-visible {
+  outline: 2px solid #00f0ff;
+  outline-offset: 6px;
 }
 
 .setting-slider::-webkit-slider-thumb {
