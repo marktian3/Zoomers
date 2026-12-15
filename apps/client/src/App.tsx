@@ -159,6 +159,9 @@ export function App() {
   const wasPointerLockedRef = useRef<boolean>(false);
   const programmaticUnlockRef = useRef<boolean>(false);
   const lastLockAutoOpenMsRef = useRef<number>(0);
+  const lastSettingsOpenMsRef = useRef<number>(0);
+  const lastSettingsCloseMsRef = useRef<number>(0);
+  const lastEscapeKeyDownMsRef = useRef<number>(0);
 
   touchEnabledRef.current = touchEnabled;
   settingsOpenRef.current = settingsOpen;
@@ -307,12 +310,14 @@ export function App() {
     keysHeldRef.current.right = false;
     resetSteerControl();
     releaseLock();
+    lastSettingsOpenMsRef.current = performance.now();
     settingsOpenRef.current = true;
     setSettingsOpen(true);
   }, [releaseLock, resetSteerControl]);
 
   const closeSettings = useCallback(
     (relockIfPlaying = true) => {
+      lastSettingsCloseMsRef.current = performance.now();
       settingsOpenRef.current = false;
       setSettingsOpen(false);
       if (settingsDialogRef.current?.open) {
@@ -745,17 +750,26 @@ export function App() {
       }
     };
 
+    const onEscapeCapture = (e: KeyboardEvent) => {
+      if (e.code === 'Escape') {
+        lastEscapeKeyDownMsRef.current = performance.now();
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Escape') {
-        if (performance.now() - lastLockAutoOpenMsRef.current < 150) return;
-        if (roomPhaseRef.current === 'match_over') return;
-        if (settingsOpenRef.current && settingsDialogRef.current?.open) return;
-        e.preventDefault();
-        if (settingsOpenRef.current) {
-          closeSettings(true);
-        } else {
-          openSettings();
+        if (e.repeat || e.defaultPrevented) return;
+        const now = performance.now();
+        if (
+          now - lastLockAutoOpenMsRef.current < 200 ||
+          now - lastSettingsCloseMsRef.current < 200
+        ) {
+          return;
         }
+        if (roomPhaseRef.current === 'match_over') return;
+        if (settingsOpenRef.current || settingsDialogRef.current?.open) return;
+        e.preventDefault();
+        openSettings();
         return;
       }
 
@@ -782,6 +796,7 @@ export function App() {
     document.addEventListener('pointerlockchange', onPointerLockChange);
     window.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onEscapeCapture, { capture: true });
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
 
@@ -828,6 +843,7 @@ export function App() {
       document.removeEventListener('pointerlockchange', onPointerLockChange);
       window.removeEventListener('mousemove', onMouseMove);
       window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onEscapeCapture, { capture: true });
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.cancelAnimationFrame(steerRafId);
@@ -1374,13 +1390,24 @@ export function App() {
         aria-labelledby={settingsTitleId}
         onPointerDown={(e) => e.stopPropagation()}
         onCancel={(e) => {
-          if (performance.now() - lastLockAutoOpenMsRef.current < 150) {
+          const now = performance.now();
+          if (
+            now - lastLockAutoOpenMsRef.current < 200 ||
+            now - lastSettingsOpenMsRef.current < 200
+          ) {
             e.preventDefault();
+            return;
           }
+          lastSettingsCloseMsRef.current = now;
         }}
         onClose={() => {
+          const now = performance.now();
+          lastSettingsCloseMsRef.current = now;
           if (settingsOpenRef.current) {
-            closeSettings(true);
+            // Skip pointer-relock if dismissed via ESC so the browser's ESC pointer-lock guard
+            // never immediately unlocks and re-triggers Settings; backdrop clicks still relock.
+            const closedViaEscape = now - lastEscapeKeyDownMsRef.current < 250;
+            closeSettings(!closedViaEscape);
           }
         }}
         {...({ closedby: 'any' } as Record<string, string>)}
