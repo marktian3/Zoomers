@@ -771,25 +771,36 @@ button:disabled {
   display: none;
 }
 
-/* Settings & Pause Modal */
-.settings-backdrop {
-  position: absolute;
-  inset: 0;
-  z-index: 10;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: calc(18px + env(safe-area-inset-top, 0px))
-    calc(18px + env(safe-area-inset-right, 0px))
-    calc(18px + env(safe-area-inset-bottom, 0px))
-    calc(18px + env(safe-area-inset-left, 0px));
-  background: rgba(2, 6, 16, 0.58);
-  backdrop-filter: blur(5px);
-  pointer-events: auto;
+/* Native Top-Layer Modal Dialogs (Settings, Pause & Match Victory) */
+.modal-dialog {
+  margin: auto;
+  color: inherit;
+  width: min(
+    430px,
+    calc(100vw - 36px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))
+  );
+  max-height: calc(
+    100dvh - 36px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)
+  );
 }
 
-.settings-panel {
+.modal-dialog.settings-panel {
+  width: min(
+    390px,
+    calc(100vw - 36px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))
+  );
   max-width: 390px;
+}
+
+.modal-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.modal-dialog::backdrop {
+  background: rgba(2, 6, 16, 0.58);
+  backdrop-filter: blur(5px);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .settings-header {

@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -106,6 +107,11 @@ export function App() {
   const sceneRef = useRef<ArenaScene | null>(null);
   const audioRef = useRef<AudioEngine | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
+  const settingsDialogRef = useRef<HTMLDialogElement | null>(null);
+  const victoryDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  const settingsTitleId = useId();
+  const victoryTitleId = useId();
 
   // Direct DOM refs for 60Hz HUD updates without triggering React re-renders
   const turboFrameRef = useRef<HTMLDivElement | null>(null);
@@ -298,13 +304,17 @@ export function App() {
     keysHeldRef.current.right = false;
     resetSteerControl();
     releaseLock();
+    settingsOpenRef.current = true;
     setSettingsOpen(true);
   }, [releaseLock, resetSteerControl]);
 
   const closeSettings = useCallback(
     (relockIfPlaying = true) => {
-      setSettingsOpen(false);
       settingsOpenRef.current = false;
+      setSettingsOpen(false);
+      if (settingsDialogRef.current?.open) {
+        settingsDialogRef.current.close();
+      }
       const inActiveDrive =
         (roomPhaseRef.current === 'countdown' || roomPhaseRef.current === 'playing') &&
         localAliveRef.current;
@@ -314,6 +324,56 @@ export function App() {
     },
     [requestLock],
   );
+
+  // Sync Settings <dialog> top-layer modal state
+  useEffect(() => {
+    const dialog = settingsDialogRef.current;
+    if (!dialog) return;
+    if (settingsOpen) {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [settingsOpen]);
+
+  // Light-dismiss fallback for browsers without native <dialog closedby="any"> (e.g. Safari):
+  // requires BOTH pointerdown and pointerup outside dialog bounds so slider drags never close it.
+  useEffect(() => {
+    const dialog = settingsDialogRef.current;
+    if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+
+    const isOutside = (e: PointerEvent) => {
+      const r = dialog.getBoundingClientRect();
+      return (
+        e.clientX < r.left ||
+        e.clientX > r.right ||
+        e.clientY < r.top ||
+        e.clientY > r.bottom
+      );
+    };
+
+    let pressedOutside = false;
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = e.target === dialog && isOutside(e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (pressedOutside && e.target === dialog && isOutside(e)) {
+        pressedOutside = false;
+        closeSettings(true);
+      } else {
+        pressedOutside = false;
+      }
+    };
+
+    dialog.addEventListener('pointerdown', onPointerDown);
+    dialog.addEventListener('pointerup', onPointerUp);
+    return () => {
+      dialog.removeEventListener('pointerdown', onPointerDown);
+      dialog.removeEventListener('pointerup', onPointerUp);
+    };
+  }, [closeSettings]);
 
   // Auto-switch between touch and mouse/keyboard based on native device pointer input
   useEffect(() => {
@@ -686,9 +746,10 @@ export function App() {
       if (e.code === 'Escape') {
         if (performance.now() - lastLockAutoOpenMsRef.current < 150) return;
         if (roomPhaseRef.current === 'match_over') return;
+        if (settingsOpenRef.current && settingsDialogRef.current?.open) return;
         e.preventDefault();
         if (settingsOpenRef.current) {
-          setSettingsOpen(false);
+          closeSettings(true);
         } else {
           openSettings();
         }
@@ -773,6 +834,23 @@ export function App() {
 
   const currentPlayer = room?.players.find((p) => p.id === playerId) ?? null;
   const inMatch = room !== null && room.phase !== 'lobby';
+  const isMatchOver = inMatch && room.phase === 'match_over';
+
+  // Sync Match Victory <dialog> top-layer modal state
+  useEffect(() => {
+    const dialog = victoryDialogRef.current;
+    if (!dialog) return;
+    if (isMatchOver) {
+      if (settingsDialogRef.current?.open) {
+        settingsDialogRef.current.close();
+      }
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [isMatchOver]);
   const canPauseSolo =
     inMatch &&
     Boolean(currentPlayer?.isHost) &&
@@ -860,7 +938,14 @@ export function App() {
       .filter((name): name is string => Boolean(name)) ?? [];
 
   const handleStartMatch = () => {
+    settingsOpenRef.current = false;
     setSettingsOpen(false);
+    if (settingsDialogRef.current?.open) {
+      settingsDialogRef.current.close();
+    }
+    if (victoryDialogRef.current?.open) {
+      victoryDialogRef.current.close();
+    }
     if (!touchEnabledRef.current) {
       requestLock();
     }
@@ -868,7 +953,11 @@ export function App() {
   };
 
   const handleStartSolo = () => {
+    settingsOpenRef.current = false;
     setSettingsOpen(false);
+    if (settingsDialogRef.current?.open) {
+      settingsDialogRef.current.close();
+    }
     if (!touchEnabledRef.current) {
       requestLock();
     }
@@ -1145,53 +1234,6 @@ export function App() {
             </div>
           )}
 
-          {/* Match Victory Modal */}
-          {room.phase === 'match_over' && (
-            <div className="hud-overlay">
-              <div className="panel victory-panel">
-                <div className="label-small">MATCH COMPLETE</div>
-                <h2 className="victory-title">
-                  {matchWinnerNames.length > 0
-                    ? `${matchWinnerNames.join(' & ')} Wins!`
-                    : 'Match Complete'}
-                </h2>
-                <ul className="player-list">
-                  {[...room.players]
-                    .sort((a, b) => b.score - a.score)
-                    .map((p) => (
-                      <li key={p.id} className="player-item">
-                        <span className="player-name">
-                          <span className="swatch" style={{ backgroundColor: p.color }} />
-                          <span>{p.name}</span>
-                        </span>
-                        <strong>
-                          {p.score} / {room.winsToVictory}
-                        </strong>
-                      </li>
-                    ))}
-                </ul>
-                {currentPlayer?.isHost ? (
-                  <div className="row">
-                    <button type="button" className="btn-primary" onClick={handleStartMatch}>
-                      Play Again
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={() => sendMessage({ type: 'return_to_lobby' })}
-                    >
-                      Lobby
-                    </button>
-                  </div>
-                ) : (
-                  <p className="subtitle" style={{ marginBottom: 0 }}>
-                    Waiting for host to start the next match...
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
-
           {/* Desktop Bottom-center Turbo Boost Bar & Pointer Lock prompt */}
           {showTurboBar && !touchEnabled && (
             <div className="bottom-hud">
@@ -1258,210 +1300,285 @@ export function App() {
         </>
       )}
 
-      {/* Universal Settings & Pause Modal (ESC on Desktop / Gear Icon on All Devices) */}
-      {settingsOpen && (
-        <div
-          className="settings-backdrop"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              closeSettings(true);
-            }
-          }}
-        >
-          <div className="panel settings-panel" role="dialog" aria-modal="true" aria-label="Settings">
-            <div className="settings-header">
-              <div>
-                <div className="label-small">
-                  {canPauseSolo ? 'GAME PAUSED' : inMatch ? 'GAME MENU' : 'PREFERENCES'}
-                </div>
-                <h2 className="settings-title">Settings</h2>
-              </div>
-            </div>
-
-            <div className="settings-section-row">
-              <span className="settings-section-label">Controls</span>
-              {hasCustomSensitivity && (
+      {/* Match Victory Native Modal Dialog */}
+      <dialog
+        ref={victoryDialogRef}
+        className="panel victory-panel modal-dialog"
+        aria-labelledby={victoryTitleId}
+        onPointerDown={(e) => e.stopPropagation()}
+        onCancel={(e) => e.preventDefault()}
+        {...({ closedby: 'none' } as Record<string, string>)}
+      >
+        {isMatchOver && room && (
+          <>
+            <div className="label-small">MATCH COMPLETE</div>
+            <h1
+              id={victoryTitleId}
+              className="victory-title"
+              tabIndex={currentPlayer?.isHost ? undefined : -1}
+              autoFocus={!currentPlayer?.isHost}
+            >
+              {matchWinnerNames.length > 0
+                ? `${matchWinnerNames.join(' & ')} Wins!`
+                : 'Match Complete'}
+            </h1>
+            <ul className="player-list">
+              {[...room.players]
+                .sort((a, b) => b.score - a.score)
+                .map((p) => (
+                  <li key={p.id} className="player-item">
+                    <span className="player-name">
+                      <span className="swatch" style={{ backgroundColor: p.color }} />
+                      <span>{p.name}</span>
+                    </span>
+                    <strong>
+                      {p.score} / {room.winsToVictory}
+                    </strong>
+                  </li>
+                ))}
+            </ul>
+            {currentPlayer?.isHost ? (
+              <div className="row">
                 <button
                   type="button"
-                  className="settings-reset-btn"
-                  onClick={() =>
-                    updateSettings(
-                      touchEnabled
-                        ? { swipeScale: 1 }
-                        : { mouseScale: 1, keyTurnScale: 1 },
-                    )
-                  }
+                  className="btn-primary"
+                  autoFocus
+                  onClick={handleStartMatch}
                 >
-                  Reset
+                  Play Again
                 </button>
-              )}
-            </div>
-
-            {touchEnabled ? (
-              <div className="setting-group">
-                <div className="setting-label-row">
-                  <label htmlFor="swipe-sens">Swipe Sensitivity</label>
-                  <span className="setting-value">{Math.round(settings.swipeScale * 100)}%</span>
-                </div>
-                <input
-                  id="swipe-sens"
-                  className="setting-slider"
-                  type="range"
-                  min={SENSITIVITY_MIN}
-                  max={SENSITIVITY_MAX}
-                  step={SENSITIVITY_STEP}
-                  value={settings.swipeScale}
-                  onChange={(e) => updateSettings({ swipeScale: Number(e.target.value) })}
-                />
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => sendMessage({ type: 'return_to_lobby' })}
+                >
+                  Lobby
+                </button>
               </div>
             ) : (
-              <>
-                <div className="setting-group">
-                  <div className="setting-label-row">
-                    <label htmlFor="mouse-sens">Mouse Sensitivity</label>
-                    <span className="setting-value">{Math.round(settings.mouseScale * 100)}%</span>
-                  </div>
-                  <input
-                    id="mouse-sens"
-                    className="setting-slider"
-                    type="range"
-                    min={SENSITIVITY_MIN}
-                    max={SENSITIVITY_MAX}
-                    step={SENSITIVITY_STEP}
-                    value={settings.mouseScale}
-                    onChange={(e) => updateSettings({ mouseScale: Number(e.target.value) })}
-                  />
-                </div>
-
-                <div className="setting-group">
-                  <div className="setting-label-row">
-                    <label htmlFor="key-sens">Key Turn Speed (A / D)</label>
-                    <span className="setting-value">{Math.round(settings.keyTurnScale * 100)}%</span>
-                  </div>
-                  <input
-                    id="key-sens"
-                    className="setting-slider"
-                    type="range"
-                    min={SENSITIVITY_MIN}
-                    max={SENSITIVITY_MAX}
-                    step={SENSITIVITY_STEP}
-                    value={settings.keyTurnScale}
-                    onChange={(e) => updateSettings({ keyTurnScale: Number(e.target.value) })}
-                  />
-                </div>
-              </>
+              <p className="subtitle" style={{ marginBottom: 0 }}>
+                Waiting for host to start the next match...
+              </p>
             )}
+          </>
+        )}
+      </dialog>
 
-            <div className="settings-divider" />
+      {/* Universal Settings & Pause Native Modal Dialog (ESC on Desktop / Gear Icon on All Devices) */}
+      <dialog
+        ref={settingsDialogRef}
+        className="panel settings-panel modal-dialog"
+        aria-labelledby={settingsTitleId}
+        onPointerDown={(e) => e.stopPropagation()}
+        onCancel={(e) => {
+          if (performance.now() - lastLockAutoOpenMsRef.current < 150) {
+            e.preventDefault();
+          }
+        }}
+        onClose={() => {
+          if (settingsOpenRef.current) {
+            closeSettings(true);
+          }
+        }}
+        {...({ closedby: 'any' } as Record<string, string>)}
+      >
+        <div className="settings-header">
+          <div>
+            <div className="label-small">
+              {canPauseSolo ? 'GAME PAUSED' : inMatch ? 'GAME MENU' : 'PREFERENCES'}
+            </div>
+            <h1 id={settingsTitleId} className="settings-title">
+              Settings
+            </h1>
+          </div>
+        </div>
 
-            <div className="settings-section-row">
-              <span className="settings-section-label">Audio</span>
+        <div className="settings-section-row">
+          <span className="settings-section-label">Controls</span>
+          {hasCustomSensitivity && (
+            <button
+              type="button"
+              className="settings-reset-btn"
+              onClick={() =>
+                updateSettings(
+                  touchEnabled
+                    ? { swipeScale: 1 }
+                    : { mouseScale: 1, keyTurnScale: 1 },
+                )
+              }
+            >
+              Reset
+            </button>
+          )}
+        </div>
+
+        {touchEnabled ? (
+          <div className="setting-group">
+            <div className="setting-label-row">
+              <label htmlFor="swipe-sens">Swipe Sensitivity</label>
+              <span className="setting-value">{Math.round(settings.swipeScale * 100)}%</span>
+            </div>
+            <input
+              id="swipe-sens"
+              className="setting-slider"
+              type="range"
+              min={SENSITIVITY_MIN}
+              max={SENSITIVITY_MAX}
+              step={SENSITIVITY_STEP}
+              value={settings.swipeScale}
+              onChange={(e) => updateSettings({ swipeScale: Number(e.target.value) })}
+            />
+          </div>
+        ) : (
+          <>
+            <div className="setting-group">
+              <div className="setting-label-row">
+                <label htmlFor="mouse-sens">Mouse Sensitivity</label>
+                <span className="setting-value">{Math.round(settings.mouseScale * 100)}%</span>
+              </div>
+              <input
+                id="mouse-sens"
+                className="setting-slider"
+                type="range"
+                min={SENSITIVITY_MIN}
+                max={SENSITIVITY_MAX}
+                step={SENSITIVITY_STEP}
+                value={settings.mouseScale}
+                onChange={(e) => updateSettings({ mouseScale: Number(e.target.value) })}
+              />
             </div>
 
             <div className="setting-group">
               <div className="setting-label-row">
-                <label htmlFor="sound-vol">Sound Volume</label>
-                <span className="setting-value">
-                  {settings.soundVolume <= 0 ? 'Muted' : `${Math.round(settings.soundVolume * 100)}%`}
-                </span>
+                <label htmlFor="key-sens">Key Turn Speed (A / D)</label>
+                <span className="setting-value">{Math.round(settings.keyTurnScale * 100)}%</span>
               </div>
               <input
-                id="sound-vol"
+                id="key-sens"
                 className="setting-slider"
                 type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={settings.soundVolume}
-                onChange={(e) => {
-                  audioRef.current?.unlock();
-                  updateSettings({ soundVolume: Number(e.target.value) });
-                }}
+                min={SENSITIVITY_MIN}
+                max={SENSITIVITY_MAX}
+                step={SENSITIVITY_STEP}
+                value={settings.keyTurnScale}
+                onChange={(e) => updateSettings({ keyTurnScale: Number(e.target.value) })}
               />
             </div>
+          </>
+        )}
 
-            <div className={`setting-toggle-row ${settings.soundVolume <= 0 ? 'is-muted' : ''}`}>
-              <div className="setting-toggle-copy">
-                <span className="setting-toggle-title">Trail Pulse</span>
-                <span className="setting-toggle-sub">Subtle rhythm as barriers spawn</span>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.trailPulse}
-                className={`toggle-pill ${settings.trailPulse ? 'is-on' : ''}`}
-                onClick={() => {
-                  audioRef.current?.unlock();
-                  updateSettings({ trailPulse: !settings.trailPulse });
-                }}
-              >
-                <span className="toggle-pill-knob" />
-                <span className="toggle-pill-text">{settings.trailPulse ? 'On' : 'Off'}</span>
-              </button>
-            </div>
+        <div className="settings-divider" />
 
-            <div className="settings-actions">
-              <button type="button" className="btn-primary" onClick={() => closeSettings(true)}>
-                {inMatch ? 'Resume' : 'Done'}
-              </button>
-
-              {inMatch && room.phase !== 'match_over' && (
-                <>
-                  {room.isSolo ? (
-                    <button
-                      type="button"
-                      className="btn-secondary btn-leave"
-                      onClick={() => {
-                        closeSettings(false);
-                        sendMessage({ type: 'leave_room' });
-                      }}
-                    >
-                      Exit Solo
-                    </button>
-                  ) : currentPlayer?.isHost ? (
-                    <div className="row">
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        style={{ flex: 1 }}
-                        onClick={() => {
-                          closeSettings(false);
-                          sendMessage({ type: 'return_to_lobby' });
-                        }}
-                      >
-                        Back to Lobby
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-secondary btn-leave"
-                        style={{ flex: 1 }}
-                        onClick={() => {
-                          closeSettings(false);
-                          sendMessage({ type: 'leave_room' });
-                        }}
-                      >
-                        Leave Room
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn-secondary btn-leave"
-                      onClick={() => {
-                        closeSettings(false);
-                        sendMessage({ type: 'leave_room' });
-                      }}
-                    >
-                      Leave Match
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
+        <div className="settings-section-row">
+          <span className="settings-section-label">Audio</span>
         </div>
-      )}
+
+        <div className="setting-group">
+          <div className="setting-label-row">
+            <label htmlFor="sound-vol">Sound Volume</label>
+            <span className="setting-value">
+              {settings.soundVolume <= 0 ? 'Muted' : `${Math.round(settings.soundVolume * 100)}%`}
+            </span>
+          </div>
+          <input
+            id="sound-vol"
+            className="setting-slider"
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={settings.soundVolume}
+            onChange={(e) => {
+              audioRef.current?.unlock();
+              updateSettings({ soundVolume: Number(e.target.value) });
+            }}
+          />
+        </div>
+
+        <div className={`setting-toggle-row ${settings.soundVolume <= 0 ? 'is-muted' : ''}`}>
+          <div className="setting-toggle-copy">
+            <span className="setting-toggle-title">Trail Pulse</span>
+            <span className="setting-toggle-sub">Subtle rhythm as barriers spawn</span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.trailPulse}
+            className={`toggle-pill ${settings.trailPulse ? 'is-on' : ''}`}
+            onClick={() => {
+              audioRef.current?.unlock();
+              updateSettings({ trailPulse: !settings.trailPulse });
+            }}
+          >
+            <span className="toggle-pill-knob" />
+            <span className="toggle-pill-text">{settings.trailPulse ? 'On' : 'Off'}</span>
+          </button>
+        </div>
+
+        <div className="settings-actions">
+          <button
+            type="button"
+            className="btn-primary"
+            autoFocus
+            onClick={() => closeSettings(true)}
+          >
+            {inMatch ? 'Resume' : 'Done'}
+          </button>
+
+          {inMatch && room.phase !== 'match_over' && (
+            <>
+              {room.isSolo ? (
+                <button
+                  type="button"
+                  className="btn-secondary btn-leave"
+                  onClick={() => {
+                    closeSettings(false);
+                    sendMessage({ type: 'leave_room' });
+                  }}
+                >
+                  Exit Solo
+                </button>
+              ) : currentPlayer?.isHost ? (
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      closeSettings(false);
+                      sendMessage({ type: 'return_to_lobby' });
+                    }}
+                  >
+                    Back to Lobby
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-leave"
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      closeSettings(false);
+                      sendMessage({ type: 'leave_room' });
+                    }}
+                  >
+                    Leave Room
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-secondary btn-leave"
+                  onClick={() => {
+                    closeSettings(false);
+                    sendMessage({ type: 'leave_room' });
+                  }}
+                >
+                  Leave Match
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </dialog>
     </div>
   );
 }
