@@ -28,6 +28,14 @@ export interface RoundEndSoundParams {
 type AudioContextConstructor = typeof AudioContext;
 
 const TRAIL_PULSE_FREQ_HZ = SIM_SPEED_MULTIPLIER / BARRIER_SPAWN_INTERVAL_GAME_SEC; // 3.733333 Hz (~112 BPM 8th notes)
+const TRAIL_PULSE_PERIOD_SEC = 1 / TRAIL_PULSE_FREQ_HZ;
+const PULSE_ONSET_FRAC = 0.4; // Perceived attack of the shaped pulse lands ~40% into each LFO cycle
+const VISUAL_PANE_DELAY_SEC = 0.012; // ~1 render frame + compositor between packet arrival and pane on screen
+const SERVER_TICK_HALF_SEC = 0.008; // Avg delay from 60Hz server tick quantization of barrier spawns
+const PHASE_EMA_ALPHA = 0.2;
+const PHASE_SOFT_RESYNC_SEC = 0.01;
+const PHASE_HARD_RESYNC_SEC = 0.05;
+const LFO_CROSSFADE_SEC = 0.04;
 const ONE_SHOT_LOOKAHEAD_SEC = 0.016; // Guarantees t0 > next hardware render quantum boundary
 const HARDWARE_LATENCY_HINT_SEC = 0.024; // ~1024-sample buffer at 48kHz prevents webview underruns
 
@@ -55,8 +63,14 @@ export class AudioEngine {
   private humFilter: BiquadFilterNode | null = null;
   private humGain: GainNode | null = null;
   private pulseLfoOsc: OscillatorNode | null = null;
+  private pulseLfoFade: GainNode | null = null;
+  private pulseLfoBus: GainNode | null = null;
+  private pulseLfoWave: PeriodicWave | null = null;
   private pulseFilterDepth: GainNode | null = null;
   private pulseSubDepth: GainNode | null = null;
+  private lfoStartTime = 0;
+  private lfoPhaseErrEma = 0;
+  private pulseArmed = false;
   private boostAirSource: AudioBufferSourceNode | null = null;
   private boostAirFilter: BiquadFilterNode | null = null;
   private boostAirGain: GainNode | null = null;
@@ -83,6 +97,7 @@ export class AudioEngine {
     this.handleVisibilityChange = () => {
       if (typeof document === 'undefined') return;
       this.tabHidden = document.hidden;
+      this.pulseArmed = false; // Re-lock LFO phase to the next pane when visible again
       this.syncPauseAndDriveEnvelope();
 
       if (this.tabHidden) {
@@ -169,6 +184,7 @@ export class AudioEngine {
   setPaused(paused: boolean): void {
     if (this.paused === paused) return;
     this.paused = paused;
+    this.pulseArmed = false; // Re-lock LFO phase to the next pane after resume
     this.syncPauseAndDriveEnvelope();
   }
 
@@ -177,9 +193,107 @@ export class AudioEngine {
    */
   setDriveState(driving: boolean, boosting: boolean): void {
     if (this.driving === driving && this.boosting === boosting) return;
+    const wasDriving = this.driving;
     this.driving = driving;
     this.boosting = boosting;
+
+    if (driving && !wasDriving) {
+      this.pulseArmed = false;
+      const ctx = this.ctx;
+      if (ctx && ctx.state === 'running') {
+        // Predict pane #1 (server spawns it one interval after GO, quantized to the next 60Hz tick)
+        const firstBeat =
+          this.measuredBeatTime(ctx) + TRAIL_PULSE_PERIOD_SEC + SERVER_TICK_HALF_SEC;
+        this.startAlignedLfo(ctx, firstBeat);
+      }
+    } else if (!driving) {
+      this.pulseArmed = false;
+    }
+
     this.syncDriveNodes();
+  }
+
+  /**
+   * Called whenever one of the local player's barrier panes arrives from the server.
+   * Phase-locks the LFO to the actual on-screen pane cadence (smoothed against tick jitter).
+   */
+  noteLocalBarrierSpawned(): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running' || !this.driving || this.paused || this.tabHidden) return;
+
+    const measured = this.measuredBeatTime(ctx);
+    if (!this.pulseArmed || !this.pulseLfoOsc) {
+      this.startAlignedLfo(ctx, measured);
+      return;
+    }
+
+    const anchor = this.lfoStartTime + PULSE_ONSET_FRAC * TRAIL_PULSE_PERIOD_SEC;
+    const k = Math.round((measured - anchor) / TRAIL_PULSE_PERIOD_SEC);
+    const predicted = anchor + k * TRAIL_PULSE_PERIOD_SEC;
+    const err = measured - predicted;
+
+    if (Math.abs(err) > PHASE_HARD_RESYNC_SEC) {
+      this.startAlignedLfo(ctx, measured);
+      return;
+    }
+
+    this.lfoPhaseErrEma += (err - this.lfoPhaseErrEma) * PHASE_EMA_ALPHA;
+    if (Math.abs(this.lfoPhaseErrEma) > PHASE_SOFT_RESYNC_SEC) {
+      this.startAlignedLfo(ctx, predicted + this.lfoPhaseErrEma);
+    }
+  }
+
+  /** Audio-clock time at which a pane arriving right now is actually seen, compensating output latency. */
+  private measuredBeatTime(ctx: AudioContext): number {
+    const ext = ctx as AudioContext & { baseLatency?: number; outputLatency?: number };
+    const latency = Math.max(0, Math.min(0.08, (ext.baseLatency ?? 0) + (ext.outputLatency ?? 0)));
+    return ctx.currentTime + VISUAL_PANE_DELAY_SEC - latency;
+  }
+
+  /**
+   * (Re)starts the pulse LFO so its perceived attack lands exactly on `beatAudioTime` (+ k periods),
+   * crossfading out any previous LFO so re-phasing is click-free.
+   */
+  private startAlignedLfo(ctx: AudioContext, beatAudioTime: number): void {
+    if (!this.pulseLfoBus || !this.pulseLfoWave) return;
+    const T = TRAIL_PULSE_PERIOD_SEC;
+    let start = beatAudioTime - PULSE_ONSET_FRAC * T;
+    const earliest = ctx.currentTime + ONE_SHOT_LOOKAHEAD_SEC;
+    if (start < earliest) start += Math.ceil((earliest - start) / T) * T;
+
+    const osc = ctx.createOscillator();
+    osc.setPeriodicWave(this.pulseLfoWave);
+    osc.frequency.value = TRAIL_PULSE_FREQ_HZ;
+    const fade = ctx.createGain();
+    fade.gain.setValueAtTime(0, ctx.currentTime);
+    fade.gain.setValueAtTime(0, start);
+    fade.gain.linearRampToValueAtTime(1, start + LFO_CROSSFADE_SEC);
+    osc.connect(fade);
+    fade.connect(this.pulseLfoBus);
+    osc.start(start);
+
+    const oldOsc = this.pulseLfoOsc;
+    const oldFade = this.pulseLfoFade;
+    if (oldOsc && oldFade) {
+      // When freshly arming, silence the stale-phase LFO immediately; otherwise crossfade at `start`
+      const fadeOutAt = this.pulseArmed ? start : ctx.currentTime;
+      oldFade.gain.cancelScheduledValues(fadeOutAt);
+      oldFade.gain.setTargetAtTime(0, fadeOutAt, LFO_CROSSFADE_SEC / 3);
+      oldOsc.stop(fadeOutAt + LFO_CROSSFADE_SEC * 4);
+      oldOsc.onended = () => {
+        oldOsc.disconnect();
+        oldFade.disconnect();
+      };
+    }
+
+    this.pulseLfoOsc = osc;
+    this.pulseLfoFade = fade;
+    this.lfoStartTime = start;
+    this.lfoPhaseErrEma = 0;
+    if (!this.pulseArmed) {
+      this.pulseArmed = true;
+      this.syncDriveNodes();
+    }
   }
 
   /**
@@ -678,11 +792,12 @@ export class AudioEngine {
    * into a defined analog synth pulse.
    */
   private createPulseLfoWave(ctx: AudioContext): PeriodicWave {
-    // Expansion of ((1 - cos(x))/2)^3 = 5/16 - (15/32)cos(x) + (3/16)cos(2x) - (1/32)cos(3x)
-    // Peak AC excursion is +11/16 (= 0.6875); scale by 16/11 so peak positive excursion === +1.0
-    const scale = 16 / 11;
-    const real = new Float32Array([0, (-15 / 32) * scale, (3 / 16) * scale, (-1 / 32) * scale]);
-    const imag = new Float32Array(4);
+    // Fourier cosine series of ((1 - cos(x))/2)^6 (DC removed, peak normalized to +1.0):
+    // narrower, crisper pulse (~40ms rise) so the attack reads as a defined beat
+    const real = new Float32Array([
+      0, -0.499369, 0.312106, -0.138714, 0.041614, -0.007566, 0.000631,
+    ]);
+    const imag = new Float32Array(real.length);
     return ctx.createPeriodicWave(real, imag, { disableNormalization: true });
   }
 
@@ -723,21 +838,20 @@ export class AudioEngine {
     const sawGain = ctx.createGain();
     sawGain.gain.value = 0.14;
 
-    // Continuous 3.7333 Hz (267.86ms) LFO modulating filter cutoff & sub depth natively in C++
-    const pulseLfo = ctx.createOscillator();
-    pulseLfo.setPeriodicWave(this.createPulseLfoWave(ctx));
-    pulseLfo.frequency.value = TRAIL_PULSE_FREQ_HZ;
+    // 3.7333 Hz (267.86ms) LFO bus modulating filter cutoff & sub depth natively in C++.
+    // LFO oscillators are (re)started phase-locked to on-screen pane arrivals.
+    this.pulseLfoWave = this.createPulseLfoWave(ctx);
+    const pulseLfoBus = ctx.createGain();
+    pulseLfoBus.gain.value = 1;
 
     const pulseFilterDepth = ctx.createGain();
     pulseFilterDepth.gain.value = 0;
-
     const pulseSubDepth = ctx.createGain();
     pulseSubDepth.gain.value = 0;
 
-    pulseLfo.connect(pulseFilterDepth);
+    pulseLfoBus.connect(pulseFilterDepth);
     pulseFilterDepth.connect(humFilter.frequency);
-
-    pulseLfo.connect(pulseSubDepth);
+    pulseLfoBus.connect(pulseSubDepth);
     pulseSubDepth.connect(subGain.gain);
 
     subOsc.connect(subGain);
@@ -756,7 +870,6 @@ export class AudioEngine {
     triL.start();
     triR.start();
     sawOsc.start();
-    pulseLfo.start();
 
     this.humSubOsc = subOsc;
     this.humSubGain = subGain;
@@ -765,7 +878,7 @@ export class AudioEngine {
     this.humSawOsc = sawOsc;
     this.humFilter = humFilter;
     this.humGain = humGain;
-    this.pulseLfoOsc = pulseLfo;
+    this.pulseLfoBus = pulseLfoBus;
     this.pulseFilterDepth = pulseFilterDepth;
     this.pulseSubDepth = pulseSubDepth;
 
@@ -834,8 +947,9 @@ export class AudioEngine {
       : this.boosting
         ? 380
         : 165;
-    const filterPulseDepth = this.trailPulseEnabled ? (this.boosting ? 185 : 135) : 0;
-    const subPulseDepth = this.trailPulseEnabled ? (this.boosting ? 0.36 : 0.32) : 0;
+    const pulseOn = this.trailPulseEnabled && this.pulseArmed;
+    const filterPulseDepth = pulseOn ? (this.boosting ? 185 : 135) : 0;
+    const subPulseDepth = pulseOn ? (this.boosting ? 0.36 : 0.32) : 0;
     const baseSubGain = this.trailPulseEnabled ? 0.68 : 0.62;
     const targetHumGain = this.boosting ? 0.12 : 0.088;
 
@@ -850,7 +964,6 @@ export class AudioEngine {
 
     this.pulseFilterDepth?.gain.setTargetAtTime(filterPulseDepth, now, 0.06);
     this.pulseSubDepth?.gain.setTargetAtTime(subPulseDepth, now, 0.06);
-    void this.pulseLfoOsc;
 
     if (this.boostAirGain && this.boostAirFilter) {
       this.boostAirFilter.frequency.setTargetAtTime(this.boosting ? 340 : 240, now, 0.12);

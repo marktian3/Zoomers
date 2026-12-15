@@ -544,6 +544,14 @@ export function App() {
           }
           case 'barriers_spawned': {
             sceneRef.current?.addBarriers(message.barriers);
+            if (
+              localAliveRef.current &&
+              playerIdRef.current !== null &&
+              message.barriers.some((b) => b.ownerId === playerIdRef.current)
+            ) {
+              // Phase-lock the trail pulse LFO to the panes actually appearing on screen
+              audioRef.current?.noteLocalBarrierSpawned();
+            }
             break;
           }
           case 'player_eliminated': {
