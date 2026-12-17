@@ -28,15 +28,20 @@ interface FeedItem {
   message: string;
 }
 
+type BoostSide = 'left' | 'right';
+
 interface ActiveSteerPointer {
   id: number;
   lastX: number;
+  originX: number;
+  deadbandUnlocked: boolean;
 }
 
 interface ControlSettings {
   mouseScale: number;
   keyTurnScale: number;
   swipeScale: number;
+  boostSide: BoostSide;
   soundVolume: number;
   trailPulse: boolean;
 }
@@ -45,6 +50,7 @@ const DEFAULT_SETTINGS: ControlSettings = {
   mouseScale: 1,
   keyTurnScale: 1,
   swipeScale: 1,
+  boostSide: 'left',
   soundVolume: 0.8,
   trailPulse: true,
 };
@@ -56,6 +62,7 @@ const SENSITIVITY_STEP = 0.05;
 const BASE_MOUSE_SENSITIVITY = 0.0032; // rad per pixel of mouse movement at 100%
 const BASE_KEYBOARD_TURN_SPEED = 4.6; // rad per second for A/D or Arrow keys at 100%
 const BASE_TOUCH_SWIPE_SENSITIVITY = 0.018; // rad per pixel of horizontal thumb drag/swipe at 100%
+const BOOST_TAP_STEER_DEADBAND_PX = 10; // Prevents accidental yaw twitch on stationary boost taps
 const BOOST_RING_RADIUS = 38;
 const BOOST_RING_CIRCUMFERENCE = 2 * Math.PI * BOOST_RING_RADIUS;
 
@@ -75,6 +82,7 @@ function readSavedSettings(): ControlSettings {
       mouseScale: clampSetting(parsed.mouseScale, SENSITIVITY_MIN, SENSITIVITY_MAX, 1),
       keyTurnScale: clampSetting(parsed.keyTurnScale, SENSITIVITY_MIN, SENSITIVITY_MAX, 1),
       swipeScale: clampSetting(parsed.swipeScale, SENSITIVITY_MIN, SENSITIVITY_MAX, 1),
+      boostSide: parsed.boostSide === 'right' ? 'right' : DEFAULT_SETTINGS.boostSide,
       soundVolume: clampSetting(parsed.soundVolume, 0, 1, DEFAULT_SETTINGS.soundVolume),
       trailPulse:
         typeof parsed.trailPulse === 'boolean' ? parsed.trailPulse : DEFAULT_SETTINGS.trailPulse,
@@ -188,6 +196,10 @@ export function App() {
           SENSITIVITY_MAX,
           prev.swipeScale,
         ),
+        boostSide:
+          patch.boostSide === 'left' || patch.boostSide === 'right'
+            ? patch.boostSide
+            : prev.boostSide,
         soundVolume: clampSetting(
           patch.soundVolume ?? prev.soundVolume,
           0,
@@ -903,11 +915,11 @@ export function App() {
     );
   }, [showTurboBar, touchEnabled, updateTurboHud, resetSteerControl]);
 
-  const handleSteerPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
+  const startSteerTracking = (
+    e: ReactPointerEvent<HTMLElement>,
+    requireDeadband: boolean,
+  ) => {
     if (activeSteerPointerRef.current !== null) return;
-
-    e.preventDefault();
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -917,12 +929,31 @@ export function App() {
     activeSteerPointerRef.current = {
       id: e.pointerId,
       lastX: e.clientX,
+      originX: e.clientX,
+      deadbandUnlocked: !requireDeadband,
     };
   };
 
-  const handleSteerPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const handleSteerPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (activeSteerPointerRef.current !== null) return;
+
+    e.preventDefault();
+    startSteerTracking(e, false);
+  };
+
+  const handleSteerPointerMove = (e: ReactPointerEvent<HTMLElement>) => {
     const active = activeSteerPointerRef.current;
     if (!active || active.id !== e.pointerId) return;
+
+    if (!active.deadbandUnlocked) {
+      if (Math.abs(e.clientX - active.originX) < BOOST_TAP_STEER_DEADBAND_PX) {
+        return;
+      }
+      active.deadbandUnlocked = true;
+      active.lastX = e.clientX;
+      return;
+    }
 
     const stepDx = e.clientX - active.lastX;
     if (stepDx === 0) return;
@@ -935,20 +966,30 @@ export function App() {
     }
   };
 
-  const handleSteerPointerEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const handleSteerPointerEnd = (e: ReactPointerEvent<HTMLElement>) => {
     if (activeSteerPointerRef.current?.id !== e.pointerId) return;
     resetSteerControl();
   };
 
   const handleTouchBoostDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
-    if (roomPhaseRef.current !== 'playing' || !localAliveRef.current) return;
 
-    if (lastBoostStateRef.current.cooldown <= 0 && !lastBoostStateRef.current.boosting) {
+    const canFireBoost =
+      roomPhaseRef.current === 'playing' &&
+      localAliveRef.current &&
+      lastBoostStateRef.current.cooldown <= 0 &&
+      !lastBoostStateRef.current.boosting;
+
+    if (canFireBoost) {
       navigator.vibrate?.(25);
+      pendingBoostRef.current = true;
     }
-    pendingBoostRef.current = true;
+
+    // Pass through horizontal swipes starting on the Boost button whenever no other finger is
+    // already steering (instant 0px response while charging; 10px deadband when firing boost).
+    startSteerTracking(e, canFireBoost);
   };
 
   const matchWinnerNames =
@@ -1291,9 +1332,14 @@ export function App() {
                 ref={boostBtnRef}
                 type="button"
                 className="touch-boost-btn"
+                data-side={settings.boostSide}
                 data-state="charging"
                 aria-label="Boost"
                 onPointerDown={handleTouchBoostDown}
+                onPointerMove={handleSteerPointerMove}
+                onPointerUp={handleSteerPointerEnd}
+                onPointerCancel={handleSteerPointerEnd}
+                onLostPointerCapture={handleSteerPointerEnd}
               >
                 <svg className="touch-boost-ring" viewBox="0 0 88 88" aria-hidden="true">
                   <circle className="touch-boost-ring-bg" cx="44" cy="44" r={BOOST_RING_RADIUS} />
@@ -1443,22 +1489,61 @@ export function App() {
         </div>
 
         {touchEnabled ? (
-          <div className="setting-group">
-            <div className="setting-label-row">
-              <label htmlFor="swipe-sens">Swipe Sensitivity</label>
-              <span className="setting-value">{Math.round(settings.swipeScale * 100)}%</span>
+          <>
+            <div className="setting-group">
+              <div className="setting-label-row">
+                <label htmlFor="swipe-sens">Swipe Sensitivity</label>
+                <span className="setting-value">{Math.round(settings.swipeScale * 100)}%</span>
+              </div>
+              <input
+                id="swipe-sens"
+                className="setting-slider"
+                type="range"
+                min={SENSITIVITY_MIN}
+                max={SENSITIVITY_MAX}
+                step={SENSITIVITY_STEP}
+                value={settings.swipeScale}
+                onChange={(e) => updateSettings({ swipeScale: Number(e.target.value) })}
+              />
             </div>
-            <input
-              id="swipe-sens"
-              className="setting-slider"
-              type="range"
-              min={SENSITIVITY_MIN}
-              max={SENSITIVITY_MAX}
-              step={SENSITIVITY_STEP}
-              value={settings.swipeScale}
-              onChange={(e) => updateSettings({ swipeScale: Number(e.target.value) })}
-            />
-          </div>
+
+            <fieldset className="setting-fieldset">
+              <div className="setting-toggle-row">
+                <div className="setting-toggle-copy">
+                  <legend className="setting-fieldset-legend">Boost Side</legend>
+                  <span className="setting-toggle-sub">Corner for your boost thumb</span>
+                </div>
+                <div className="segmented-control">
+                  <label
+                    className={`segmented-option ${settings.boostSide === 'left' ? 'is-selected' : ''}`}
+                  >
+                    <input
+                      type="radio"
+                      name="boost-side"
+                      value="left"
+                      className="visually-hidden"
+                      checked={settings.boostSide === 'left'}
+                      onChange={() => updateSettings({ boostSide: 'left' })}
+                    />
+                    <span>Left</span>
+                  </label>
+                  <label
+                    className={`segmented-option ${settings.boostSide === 'right' ? 'is-selected' : ''}`}
+                  >
+                    <input
+                      type="radio"
+                      name="boost-side"
+                      value="right"
+                      className="visually-hidden"
+                      checked={settings.boostSide === 'right'}
+                      onChange={() => updateSettings({ boostSide: 'right' })}
+                    />
+                    <span>Right</span>
+                  </label>
+                </div>
+              </div>
+            </fieldset>
+          </>
         ) : (
           <>
             <div className="setting-group">

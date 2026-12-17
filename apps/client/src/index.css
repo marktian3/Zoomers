@@ -663,8 +663,9 @@ button:disabled {
 
 .touch-boost-btn {
   position: absolute;
-  right: calc(20px + env(safe-area-inset-right, 0px));
-  bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+  left: max(20px, calc(20px + env(safe-area-inset-left, 0px)));
+  right: auto;
+  bottom: max(20px, calc(20px + env(safe-area-inset-bottom, 0px)));
   z-index: 3;
   width: 88px;
   height: 88px;
@@ -681,6 +682,11 @@ button:disabled {
   backdrop-filter: blur(6px);
   touch-action: none;
   transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 90ms ease;
+}
+
+.touch-boost-btn[data-side='right'] {
+  left: auto;
+  right: max(20px, calc(20px + env(safe-area-inset-right, 0px)));
 }
 
 .touch-boost-btn[data-state='charging'] {
@@ -1005,6 +1011,89 @@ button:disabled {
 
 .toggle-pill-text {
   font-variant-numeric: tabular-nums;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+.setting-fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-inline-size: 0;
+}
+
+.setting-fieldset-legend {
+  padding: 0;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: #cfe4fb;
+}
+
+.segmented-control {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  gap: 2px;
+  border-radius: 999px;
+  background: rgba(10, 20, 40, 0.92);
+  border: 1px solid rgba(130, 175, 230, 0.28);
+}
+
+.segmented-option {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 54px;
+  min-block-size: 30px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  color: #8ba8c7;
+  font-size: 0.76rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.segmented-option.is-selected {
+  background: rgba(0, 224, 255, 0.18);
+  color: #d6fbff;
+  box-shadow:
+    inset 0 0 0 1px rgba(0, 240, 255, 0.55),
+    0 0 12px rgba(0, 240, 255, 0.18);
+}
+
+.segmented-option:has(input:focus-visible) {
+  outline: 2px solid #55ffff;
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .segmented-option,
+  .toggle-pill {
+    min-block-size: 44px;
+    min-inline-size: 56px;
+  }
+}
+
+@media (forced-colors: active) {
+  .segmented-option.is-selected {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 .settings-actions {
