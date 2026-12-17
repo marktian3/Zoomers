@@ -1,5 +1,3 @@
-import crypto from 'node:crypto';
-import type { WebSocket } from 'ws';
 import {
   ARENA_VISUAL_SIZE,
   MAX_PLAYERS_PER_ROOM,
@@ -23,8 +21,15 @@ import {
   type SimCollision,
 } from '@zoomers/shared';
 
+const SOCKET_OPEN = 1;
+
+export interface SocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+}
+
 interface ConnectedPlayer extends PlayerSummary {
-  socket: WebSocket;
+  socket: SocketLike;
 }
 
 interface ScheduledTimer {
@@ -53,9 +58,9 @@ interface Room {
 
 export class RoomManager {
   private readonly rooms = new Map<string, Room>();
-  private readonly socketMembership = new Map<WebSocket, { roomCode: string; playerId: string }>();
+  private readonly socketMembership = new Map<SocketLike, { roomCode: string; playerId: string }>();
 
-  createRoom(socket: WebSocket, rawName: string): void {
+  createRoom(socket: SocketLike, rawName: string): void {
     this.leaveCurrentRoom(socket);
 
     const code = this.generateUniqueCode();
@@ -98,7 +103,7 @@ export class RoomManager {
     });
   }
 
-  startSolo(socket: WebSocket, rawName: string): void {
+  startSolo(socket: SocketLike, rawName: string): void {
     this.leaveCurrentRoom(socket);
 
     const code = this.generateUniqueCode();
@@ -143,7 +148,7 @@ export class RoomManager {
     this.startNextRound(room);
   }
 
-  joinRoom(socket: WebSocket, rawCode: string, rawName: string): void {
+  joinRoom(socket: SocketLike, rawCode: string, rawName: string): void {
     this.leaveCurrentRoom(socket);
 
     const code = rawCode.trim().toUpperCase();
@@ -208,7 +213,7 @@ export class RoomManager {
     }
   }
 
-  setReady(socket: WebSocket, ready: boolean): void {
+  setReady(socket: SocketLike, ready: boolean): void {
     const ctx = this.getContext(socket);
     if (!ctx || ctx.room.phase !== 'lobby') return;
 
@@ -216,7 +221,7 @@ export class RoomManager {
     this.broadcast(ctx.room, { type: 'room_updated', room: this.toSnapshot(ctx.room) });
   }
 
-  startGame(socket: WebSocket): void {
+  startGame(socket: SocketLike): void {
     const ctx = this.getContext(socket);
     if (!ctx) return;
 
@@ -246,7 +251,7 @@ export class RoomManager {
     this.startNextRound(room);
   }
 
-  setPaused(socket: WebSocket, paused: boolean): void {
+  setPaused(socket: SocketLike, paused: boolean): void {
     const ctx = this.getContext(socket);
     if (!ctx) return;
 
@@ -260,7 +265,7 @@ export class RoomManager {
     this.setRoomPaused(room, Boolean(paused));
   }
 
-  returnToLobby(socket: WebSocket): void {
+  returnToLobby(socket: SocketLike): void {
     const ctx = this.getContext(socket);
     if (!ctx || !ctx.player.isHost) return;
 
@@ -280,7 +285,7 @@ export class RoomManager {
     this.broadcast(room, { type: 'room_updated', room: this.toSnapshot(room) });
   }
 
-  handlePlayerInput(socket: WebSocket, targetYaw: number, boostPressed: boolean): void {
+  handlePlayerInput(socket: SocketLike, targetYaw: number, boostPressed: boolean): void {
     const ctx = this.getContext(socket);
     if (!ctx) return;
 
@@ -297,12 +302,12 @@ export class RoomManager {
     }
   }
 
-  leaveRoom(socket: WebSocket): void {
+  leaveRoom(socket: SocketLike): void {
     this.leaveCurrentRoom(socket);
     this.send(socket, { type: 'room_left' });
   }
 
-  leaveCurrentRoom(socket: WebSocket): void {
+  leaveCurrentRoom(socket: SocketLike): void {
     const membership = this.socketMembership.get(socket);
     if (!membership) return;
 
@@ -610,7 +615,7 @@ export class RoomManager {
     room.timers.clear();
   }
 
-  private getContext(socket: WebSocket): { room: Room; player: ConnectedPlayer } | null {
+  private getContext(socket: SocketLike): { room: Room; player: ConnectedPlayer } | null {
     const membership = this.socketMembership.get(socket);
     if (!membership) return null;
     const room = this.rooms.get(membership.roomCode);
@@ -620,10 +625,12 @@ export class RoomManager {
   }
 
   private generateUniqueCode(): string {
+    const randomBuf = new Uint32Array(1);
     for (let attempt = 0; attempt < 100; attempt++) {
       let code = '';
       for (let i = 0; i < ROOM_CODE_LENGTH; i++) {
-        const index = crypto.randomInt(0, ROOM_CODE_ALPHABET.length);
+        crypto.getRandomValues(randomBuf);
+        const index = randomBuf[0]! % ROOM_CODE_ALPHABET.length;
         code += ROOM_CODE_ALPHABET.charAt(index);
       }
       if (!this.rooms.has(code)) {
@@ -659,8 +666,8 @@ export class RoomManager {
     };
   }
 
-  private send(socket: WebSocket, message: ServerMessage): void {
-    if (socket.readyState === socket.OPEN) {
+  private send(socket: SocketLike, message: ServerMessage): void {
+    if (socket.readyState === SOCKET_OPEN) {
       socket.send(JSON.stringify(message));
     }
   }
@@ -668,7 +675,7 @@ export class RoomManager {
   private broadcast(room: Room, message: ServerMessage, excludePlayerId?: string): void {
     const encoded = JSON.stringify(message);
     for (const player of room.players.values()) {
-      if (player.id !== excludePlayerId && player.socket.readyState === player.socket.OPEN) {
+      if (player.id !== excludePlayerId && player.socket.readyState === SOCKET_OPEN) {
         player.socket.send(encoded);
       }
     }

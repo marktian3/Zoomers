@@ -9,8 +9,10 @@
   ],
   "scripts": {
     "dev": "npm run build --workspace=@zoomers/shared && concurrently -n shared,server,client -c cyan,green,magenta \"npm run dev --workspace=@zoomers/shared\" \"npm run dev --workspace=@zoomers/server\" \"npm run dev --workspace=@zoomers/client\"",
+    "dev:cf": "npm run build --workspace=@zoomers/shared && npm run build --workspace=@zoomers/client && npm run dev --workspace=@zoomers/worker",
+    "deploy:cf": "npm run build --workspace=@zoomers/shared && npm run build --workspace=@zoomers/client && npm run deploy --workspace=@zoomers/worker",
     "build": "npm run build --workspace=@zoomers/shared && npm run build --workspace=@zoomers/server && npm run build --workspace=@zoomers/client",
-    "typecheck": "npm run build --workspace=@zoomers/shared && npm run typecheck --workspace=@zoomers/server && npm run typecheck --workspace=@zoomers/client"
+    "typecheck": "npm run build --workspace=@zoomers/shared && npm run typecheck --workspace=@zoomers/server && npm run typecheck --workspace=@zoomers/client && npm run typecheck --workspace=@zoomers/worker"
   },
   "devDependencies": {
     "concurrently": "^9.1.0",

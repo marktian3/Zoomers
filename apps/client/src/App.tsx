@@ -107,6 +107,8 @@ function detectCoarsePointer(): boolean {
 }
 
 function getWsUrl(): string {
+  const configured = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
+  if (configured) return configured;
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${protocol}//${window.location.host}/ws`;
 }
