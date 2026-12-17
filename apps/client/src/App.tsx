@@ -4,6 +4,7 @@ import {
   useId,
   useRef,
   useState,
+  type FormEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
@@ -110,6 +111,81 @@ function getWsUrl(): string {
   return `${protocol}//${window.location.host}/ws`;
 }
 
+function parseInviteCodeFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  const raw = new URLSearchParams(window.location.search).get('room');
+  if (!raw) return null;
+  const cleaned = raw.trim().toUpperCase();
+  if (cleaned.length !== ROOM_CODE_LENGTH || !/^[A-Z0-9]+$/.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+function buildRoomInviteUrl(code: string): string {
+  const url = new URL(window.location.href);
+  url.search = '';
+  url.hash = '';
+  url.searchParams.set('room', code);
+  return url.toString();
+}
+
+function syncRoomParamInUrl(code: string | null): void {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  const current = url.searchParams.get('room');
+  if (code) {
+    if (current === code) return;
+    url.searchParams.set('room', code);
+  } else {
+    if (current === null) return;
+    url.searchParams.delete('room');
+  }
+  window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+}
+
+function legacyClipboardCopy(text: string): boolean {
+  if (typeof document === 'undefined') return false;
+  const previousFocus = document.activeElement as HTMLElement | null;
+  const field = Object.assign(document.createElement('textarea'), { value: text });
+  field.setAttribute('readonly', '');
+  field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0;pointer-events:none';
+  document.body.append(field);
+  field.select();
+  try {
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    previousFocus?.focus?.({ preventScroll: true });
+  }
+}
+
+function ShareIcon() {
+  return (
+    <svg className="invite-btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81 1.66 0 3-1.34 3-3s-1.34-3-3-3-3 1.34-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9c-1.66 0-3 1.34-3 3s1.34 3 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.16c-.05.21-.08.43-.08.65 0 1.61 1.31 2.92 2.92 2.92s2.92-1.31 2.92-2.92-1.31-2.92-2.92-2.92z" />
+    </svg>
+  );
+}
+
+function LinkIcon() {
+  return (
+    <svg className="invite-btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z" />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg className="invite-btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17z" />
+    </svg>
+  );
+}
+
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sceneRef = useRef<ArenaScene | null>(null);
@@ -149,7 +225,12 @@ export function App() {
 
   const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
   const [playerName, setPlayerName] = useState('');
-  const [roomCodeInput, setRoomCodeInput] = useState('');
+  const [invitedRoomCode, setInvitedRoomCode] = useState<string | null>(() =>
+    parseInviteCodeFromUrl(),
+  );
+  const [roomCodeInput, setRoomCodeInput] = useState<string>(() => parseInviteCodeFromUrl() ?? '');
+  const [copyFeedbackState, setCopyFeedbackState] = useState<'copied' | 'failed' | null>(null);
+  const [copyStatusText, setCopyStatusText] = useState('');
   const [playerId, setPlayerId] = useState<string | null>(null);
   const [room, setRoom] = useState<RoomStateSnapshot | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -170,6 +251,11 @@ export function App() {
   const lastSettingsOpenMsRef = useRef<number>(0);
   const lastSettingsCloseMsRef = useRef<number>(0);
   const lastEscapeKeyDownMsRef = useRef<number>(0);
+  const invitedRoomCodeRef = useRef<string | null>(invitedRoomCode);
+  const copyFeedbackTimerRef = useRef<number | null>(null);
+  const lastCopyAnnounceRef = useRef<string>('');
+
+  invitedRoomCodeRef.current = invitedRoomCode;
 
   touchEnabledRef.current = touchEnabled;
   settingsOpenRef.current = settingsOpen;
@@ -237,6 +323,8 @@ export function App() {
     setRoundBanner(null);
     setCountdown(null);
     setKillFeed([]);
+    setCopyFeedbackState(null);
+    setCopyStatusText('');
     sceneRef.current?.setPaused(false);
     sceneRef.current?.setLocalPlayer(null);
     sceneRef.current?.enterLobbyView();
@@ -394,6 +482,25 @@ export function App() {
       dialog.removeEventListener('pointerup', onPointerUp);
     };
   }, [closeSettings]);
+
+  // Keep invite code synced if user navigates browser history while on home screen
+  useEffect(() => {
+    const onPopState = () => {
+      if (playerIdRef.current !== null) return;
+      const code = parseInviteCodeFromUrl();
+      setInvitedRoomCode(code);
+      if (code) {
+        setRoomCodeInput(code);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+    };
+  }, []);
 
   // Auto-switch between touch and mouse/keyboard based on native device pointer input
   useEffect(() => {
@@ -557,7 +664,9 @@ export function App() {
             playerIdRef.current = message.playerId;
             setPlayerId(message.playerId);
             setRoom(message.room);
+            setInvitedRoomCode(null);
             setErrorMessage(null);
+            syncRoomParamInUrl(message.room.isSolo ? null : message.room.code);
             sceneRef.current?.setLocalPlayer(message.playerId);
             break;
           }
@@ -566,6 +675,9 @@ export function App() {
             break;
           }
           case 'room_left': {
+            syncRoomParamInUrl(null);
+            setInvitedRoomCode(null);
+            setRoomCodeInput('');
             resetClientRoomState();
             setErrorMessage(null);
             break;
@@ -673,6 +785,13 @@ export function App() {
           }
           case 'error': {
             setErrorMessage(message.message);
+            if (
+              invitedRoomCodeRef.current !== null &&
+              (message.code === 'ROOM_NOT_FOUND' || message.code === 'ROOM_FULL')
+            ) {
+              setInvitedRoomCode(null);
+              syncRoomParamInUrl(null);
+            }
             break;
           }
           case 'pong':
@@ -1024,6 +1143,93 @@ export function App() {
     sendMessage({ type: 'start_solo', playerName });
   };
 
+  const reportCopyOutcome = useCallback((ok: boolean) => {
+    if (copyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(copyFeedbackTimerRef.current);
+    }
+    setCopyFeedbackState(null);
+    setCopyStatusText('');
+
+    let message = ok ? 'Link copied' : 'Copy failed';
+    if (message === lastCopyAnnounceRef.current) {
+      message += '\u00A0';
+    }
+    lastCopyAnnounceRef.current = message;
+
+    window.requestAnimationFrame(() => {
+      setCopyFeedbackState(ok ? 'copied' : 'failed');
+      setCopyStatusText(message);
+    });
+
+    copyFeedbackTimerRef.current = window.setTimeout(() => {
+      copyFeedbackTimerRef.current = null;
+      setCopyFeedbackState(null);
+      setCopyStatusText('');
+    }, 2000);
+  }, []);
+
+  const handleCopyInviteLink = useCallback(
+    async (code: string) => {
+      const inviteUrl = buildRoomInviteUrl(code);
+      try {
+        if (!navigator.clipboard?.writeText) {
+          throw new Error('Clipboard API unavailable');
+        }
+        await navigator.clipboard.writeText(inviteUrl);
+        reportCopyOutcome(true);
+      } catch {
+        const ok = legacyClipboardCopy(inviteUrl);
+        reportCopyOutcome(ok);
+      }
+    },
+    [reportCopyOutcome],
+  );
+
+  const handleShareInviteLink = useCallback(
+    async (code: string) => {
+      const inviteUrl = buildRoomInviteUrl(code);
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        try {
+          await navigator.share({
+            title: 'Zoomers',
+            text: `Join Room ${code} on Zoomers`,
+            url: inviteUrl,
+          });
+          return;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            return;
+          }
+          if ((err as { name?: string } | null)?.name === 'AbortError') {
+            return;
+          }
+        }
+      }
+      await handleCopyInviteLink(code);
+    },
+    [handleCopyInviteLink],
+  );
+
+  const handleDismissInvite = () => {
+    setInvitedRoomCode(null);
+    setRoomCodeInput('');
+    setErrorMessage(null);
+    syncRoomParamInUrl(null);
+  };
+
+  const handleInviteJoinSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!invitedRoomCode || connectionState !== 'connected') return;
+    sendMessage({
+      type: 'join_room',
+      code: invitedRoomCode,
+      playerName,
+    });
+  };
+
+  const canNativeShare =
+    touchEnabled && typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+
   const hasCustomSensitivity = touchEnabled
     ? settings.swipeScale !== 1
     : settings.mouseScale !== 1 || settings.keyTurnScale !== 1;
@@ -1056,80 +1262,193 @@ export function App() {
               {errorMessage && <div className="error-banner">{errorMessage}</div>}
 
               {!room ? (
-                <>
-                  <div className="field">
-                    <label htmlFor="player-name">Callsign</label>
-                    <input
-                      id="player-name"
-                      type="text"
-                      maxLength={18}
-                      placeholder="Enter your name"
-                      value={playerName}
-                      onChange={(e) => setPlayerName(e.target.value)}
-                    />
-                  </div>
+                invitedRoomCode ? (
+                  <form className="invite-join-form" onSubmit={handleInviteJoinSubmit}>
+                    <div className="invite-target-badge">
+                      <span className="label-small">INVITED TO ROOM</span>
+                      <span className="invite-target-code">{invitedRoomCode}</span>
+                    </div>
 
-                  <div className="home-actions">
+                    <div className="field">
+                      <label htmlFor="player-name">Callsign</label>
+                      <input
+                        id="player-name"
+                        type="text"
+                        maxLength={18}
+                        placeholder="Enter your name"
+                        autoComplete="nickname"
+                        enterKeyHint="go"
+                        value={playerName}
+                        onChange={(e) => setPlayerName(e.target.value)}
+                      />
+                    </div>
+
                     <button
-                      type="button"
+                      type="submit"
                       className="btn-primary"
                       disabled={connectionState !== 'connected'}
-                      onClick={() => sendMessage({ type: 'create_room', playerName })}
                     >
-                      Create Room
+                      Join Room {invitedRoomCode}
                     </button>
+
                     <button
                       type="button"
-                      className="btn-secondary btn-solo"
-                      disabled={connectionState !== 'connected'}
-                      onClick={handleStartSolo}
+                      className="btn-link-subtle"
+                      onClick={handleDismissInvite}
                     >
-                      Play Solo
+                      Create or join another room
                     </button>
-                  </div>
+                  </form>
+                ) : (
+                  <>
+                    <div className="field">
+                      <label htmlFor="player-name">Callsign</label>
+                      <input
+                        id="player-name"
+                        type="text"
+                        maxLength={18}
+                        placeholder="Enter your name"
+                        autoComplete="nickname"
+                        value={playerName}
+                        onChange={(e) => setPlayerName(e.target.value)}
+                      />
+                    </div>
 
-                  <div className="divider">OR JOIN WITH 4-LETTER CODE</div>
+                    <div className="home-actions">
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={connectionState !== 'connected'}
+                        onClick={() => sendMessage({ type: 'create_room', playerName })}
+                      >
+                        Create Room
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary btn-solo"
+                        disabled={connectionState !== 'connected'}
+                        onClick={handleStartSolo}
+                      >
+                        Play Solo
+                      </button>
+                    </div>
 
-                  <div className="row">
-                    <input
-                      className="code-input"
-                      type="text"
-                      maxLength={ROOM_CODE_LENGTH}
-                      placeholder="ABCD"
-                      value={roomCodeInput}
-                      onChange={(e) => setRoomCodeInput(e.target.value.toUpperCase())}
-                    />
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={
-                        connectionState !== 'connected' ||
-                        roomCodeInput.trim().length !== ROOM_CODE_LENGTH
-                      }
-                      onClick={() =>
+                    <div className="divider">OR JOIN WITH 4-LETTER CODE</div>
+
+                    <form
+                      className="row"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (
+                          connectionState !== 'connected' ||
+                          roomCodeInput.trim().length !== ROOM_CODE_LENGTH
+                        ) {
+                          return;
+                        }
                         sendMessage({
                           type: 'join_room',
                           code: roomCodeInput,
                           playerName,
-                        })
-                      }
+                        });
+                      }}
                     >
-                      Join
-                    </button>
-                  </div>
-                </>
+                      <label htmlFor="room-code-input" className="visually-hidden">
+                        4-letter room code
+                      </label>
+                      <input
+                        id="room-code-input"
+                        className="code-input"
+                        type="text"
+                        maxLength={ROOM_CODE_LENGTH}
+                        placeholder="ABCD"
+                        autoComplete="off"
+                        autoCapitalize="characters"
+                        spellCheck={false}
+                        enterKeyHint="go"
+                        value={roomCodeInput}
+                        onChange={(e) => setRoomCodeInput(e.target.value.toUpperCase())}
+                      />
+                      <button
+                        type="submit"
+                        className="btn-secondary"
+                        disabled={
+                          connectionState !== 'connected' ||
+                          roomCodeInput.trim().length !== ROOM_CODE_LENGTH
+                        }
+                      >
+                        Join
+                      </button>
+                    </form>
+                  </>
+                )
               ) : (
                 <>
-                  <div className="room-badge">
-                    <div>
-                      <div className="label-small">ROOM CODE</div>
-                      <div className="room-code">{room.code}</div>
-                    </div>
-                    <div className="room-meta">
+                  <div className="room-card">
+                    <div className="room-badge">
                       <div>
-                        {room.players.length} / {room.maxPlayers} players
+                        <div className="label-small">ROOM CODE</div>
+                        <div className="room-code">{room.code}</div>
                       </div>
-                      <div>First to {room.winsToVictory}</div>
+                      <div className="room-meta">
+                        <div>
+                          {room.players.length} / {room.maxPlayers} players
+                        </div>
+                        <div>First to {room.winsToVictory}</div>
+                      </div>
+                    </div>
+
+                    <div className="invite-bar">
+                      {canNativeShare ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-secondary invite-share-btn"
+                            onClick={() => void handleShareInviteLink(room.code)}
+                          >
+                            <ShareIcon />
+                            <span>Share Invite</span>
+                          </button>
+                          <div className="invite-copy-wrap">
+                            <button
+                              type="button"
+                              className="btn-secondary invite-copy-btn"
+                              data-copied={copyFeedbackState === 'copied' ? '' : undefined}
+                              data-failed={copyFeedbackState === 'failed' ? '' : undefined}
+                              onClick={() => void handleCopyInviteLink(room.code)}
+                            >
+                              {copyFeedbackState === 'copied' ? <CheckIcon /> : <LinkIcon />}
+                              <span>Copy Link</span>
+                            </button>
+                            <span
+                              role="status"
+                              className={`invite-copy-tip ${copyFeedbackState ? 'is-visible' : ''}`}
+                              data-state={copyFeedbackState ?? undefined}
+                            >
+                              {copyStatusText}
+                            </span>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="invite-copy-wrap is-full">
+                          <button
+                            type="button"
+                            className="btn-secondary invite-copy-btn is-full"
+                            data-copied={copyFeedbackState === 'copied' ? '' : undefined}
+                            data-failed={copyFeedbackState === 'failed' ? '' : undefined}
+                            onClick={() => void handleCopyInviteLink(room.code)}
+                          >
+                            {copyFeedbackState === 'copied' ? <CheckIcon /> : <LinkIcon />}
+                            <span>Copy Invite Link</span>
+                          </button>
+                          <span
+                            role="status"
+                            className={`invite-copy-tip ${copyFeedbackState ? 'is-visible' : ''}`}
+                            data-state={copyFeedbackState ?? undefined}
+                          >
+                            {copyStatusText}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </div>
 
