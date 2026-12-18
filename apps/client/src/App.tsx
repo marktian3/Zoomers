@@ -14,6 +14,7 @@ import {
   TURBO_INITIAL_COOLDOWN_GAME_SEC,
   WINS_TO_VICTORY,
   normalizeAngle,
+  shortestAngleDelta,
   type ClientMessage,
   type EliminationEvent,
   type RoomStateSnapshot,
@@ -64,6 +65,7 @@ const BASE_MOUSE_SENSITIVITY = 0.0032; // rad per pixel of mouse movement at 100
 const BASE_KEYBOARD_TURN_SPEED = 4.6; // rad per second for A/D or Arrow keys at 100%
 const BASE_TOUCH_SWIPE_SENSITIVITY = 0.018; // rad per pixel of horizontal thumb drag/swipe at 100%
 const BOOST_TAP_STEER_DEADBAND_PX = 10; // Prevents accidental yaw twitch on stationary boost taps
+const INPUT_YAW_EPSILON_RAD = 0.002; // ~0.11 deg threshold for delta-only player_input sends
 const BOOST_RING_RADIUS = 38;
 const BOOST_RING_CIRCUMFERENCE = 2 * Math.PI * BOOST_RING_RADIUS;
 
@@ -215,6 +217,7 @@ export function App() {
   const roomPhaseRef = useRef<RoomStateSnapshot['phase']>('lobby');
   const localAliveRef = useRef<boolean>(false);
   const localYawRef = useRef<number>(0);
+  const lastSentYawRef = useRef<number | null>(null);
   const pendingBoostRef = useRef<boolean>(false);
   const keysHeldRef = useRef<{ left: boolean; right: boolean }>({ left: false, right: false });
   const activeSteerPointerRef = useRef<ActiveSteerPointer | null>(null);
@@ -693,7 +696,10 @@ export function App() {
             audioRef.current?.setDriveState(false, false);
             if (meCycle) {
               localYawRef.current = meCycle.heading;
+              lastSentYawRef.current = meCycle.heading;
               updateTurboHud(meCycle.boostCooldown, meCycle.boosting, meCycle.boostRemaining);
+            } else {
+              lastSentYawRef.current = null;
             }
             sceneRef.current?.resetRound(message.cycles, message.barriers, amAlive);
             break;
@@ -955,9 +961,14 @@ export function App() {
     };
     steerRafId = window.requestAnimationFrame(stepKeyboardSteer);
 
-    // 60Hz authoritative network input sender
+    // Delta-only 60Hz authoritative network input sender:
+    // sends at full 60Hz while actively turning or boosting, and 0Hz when gliding straight.
     const intervalId = window.setInterval(() => {
-      if (roomPhaseRef.current !== 'playing' || !localAliveRef.current) {
+      if (
+        roomPhaseRef.current !== 'playing' ||
+        !localAliveRef.current ||
+        settingsOpenRef.current
+      ) {
         pendingBoostRef.current = false;
         return;
       }
@@ -965,9 +976,20 @@ export function App() {
       const boostPressed = pendingBoostRef.current;
       pendingBoostRef.current = false;
 
+      const currentYaw = localYawRef.current;
+      const lastSentYaw = lastSentYawRef.current;
+      const yawChanged =
+        lastSentYaw === null ||
+        Math.abs(shortestAngleDelta(lastSentYaw, currentYaw)) > INPUT_YAW_EPSILON_RAD;
+
+      if (!boostPressed && !yawChanged) {
+        return;
+      }
+
+      lastSentYawRef.current = currentYaw;
       sendMessage({
         type: 'player_input',
-        targetYaw: localYawRef.current,
+        targetYaw: currentYaw,
         boostPressed,
       });
     }, 1000 / 60);
