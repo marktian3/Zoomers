@@ -87,7 +87,12 @@ export class ZoomersHub implements DurableObject {
             this.roomManager.leaveRoom(socket);
             break;
           case 'player_input':
-            this.roomManager.handlePlayerInput(socket, message.targetYaw, message.boostPressed);
+            this.roomManager.handlePlayerInput(
+              socket,
+              message.targetYaw,
+              message.boostPressed,
+              message.seq,
+            );
             break;
           case 'ping': {
             const pong: ServerMessage = {

@@ -18,7 +18,9 @@ import {
   TURBO_SPEED_MULTIPLIER,
   normalizeAngle,
   shortestAngleDelta,
+  stepCycleKinematics,
   type BarrierPoint,
+  type CycleKinematics,
   type CycleState,
 } from '@zoomers/shared';
 
@@ -29,10 +31,18 @@ export interface NetTelemetrySnapshot {
   rxHz: number;
   dtRecvAvgMs: number;
   dtRecvMaxMs: number;
+  dtSrvMaxMs: number;
   errPosMax: number;
   errDegMax: number;
   yawLagDeg: number;
   extrapAvgMs: number;
+}
+
+interface PendingLocalInput {
+  seq: number;
+  clientTimeMs: number;
+  targetYaw: number;
+  boostPressed: boolean;
 }
 
 interface VisualCycle {
@@ -51,11 +61,15 @@ interface VisualCycle {
   errZ: number;
   errHeading: number;
   errTimeMs: number;
-  // Latest authoritative server snapshot for kinematic dead-reckoning
+  // Latest authoritative server snapshot for kinematic dead-reckoning / reconciliation
   snapX: number;
   snapZ: number;
   snapHeading: number;
   snapTargetYaw: number;
+  snapBoosting: boolean;
+  snapBoostRemaining: number;
+  snapBoostCooldown: number;
+  snapLastInputSeq: number;
   snapServerTimeMs: number;
   moving: boolean;
   alive: boolean;
@@ -73,7 +87,9 @@ interface ExplosionParticle {
 }
 
 const MAX_BARRIERS = 16000;
-const MAX_EXTRAPOLATION_SEC = 0.12; // Cap forward dead-reckoning at 120ms if connection stalls
+const MAX_EXTRAPOLATION_SEC = 0.12; // Cap remote dead-reckoning at 120ms if connection stalls
+const MAX_LOCAL_PREDICTION_MS = 250; // Cap local prediction + reconciliation lead (RTT + jitter burst)
+const MAX_PENDING_INPUTS = 120;
 const CHASE_FOV = 46;
 const CHASE_PITCH_RAD = (CHASE_CAMERA_PITCH_DEG * Math.PI) / 180;
 const CHASE_HORIZ_DIST = CHASE_CAMERA_DISTANCE * Math.cos(CHASE_PITCH_RAD);
@@ -120,6 +136,11 @@ export class ArenaScene {
   private paused = false;
   private pausedAtMs = 0;
 
+  // Client-side prediction & server reconciliation state for local player
+  private readonly pendingInputs: PendingLocalInput[] = [];
+  private baselineRttMs = 0;
+  private hasRttSample = false;
+
   private animationFrameId: number | null = null;
   private lastFrameMs = performance.now();
 
@@ -128,9 +149,11 @@ export class ArenaScene {
   private netFrameCount = 0;
   private netRxCount = 0;
   private netLastRxMs = 0;
+  private netLastSrvMs = 0;
   private netDtRecvSumMs = 0;
   private netDtRecvSamples = 0;
   private netDtRecvMaxMs = 0;
+  private netDtSrvMaxMs = 0;
   private netErrPosMax = 0;
   private netErrDegMax = 0;
   private netExtrapSumMs = 0;
@@ -192,6 +215,34 @@ export class ArenaScene {
     this.netDebugEnabled = enabled;
     this.netLastConsumeMs = performance.now();
     this.netLastRxMs = 0;
+    this.netLastSrvMs = 0;
+  }
+
+  recordLocalInput(seq: number, targetYaw: number, boostPressed: boolean, clientTimeMs: number): void {
+    this.pendingInputs.push({
+      seq,
+      clientTimeMs,
+      targetYaw: normalizeAngle(targetYaw),
+      boostPressed,
+    });
+    if (this.pendingInputs.length > MAX_PENDING_INPUTS) {
+      this.pendingInputs.splice(0, this.pendingInputs.length - MAX_PENDING_INPUTS);
+    }
+  }
+
+  recordRttSample(rttMs: number): void {
+    if (!Number.isFinite(rttMs) || rttMs < 0) return;
+    const sample = Math.min(rttMs, 350);
+    if (!this.hasRttSample) {
+      this.baselineRttMs = sample;
+      this.hasRttSample = true;
+    } else if (sample < this.baselineRttMs) {
+      // Track minimum baseline RTT quickly so jitter spikes don't inflate prediction lead
+      this.baselineRttMs += (sample - this.baselineRttMs) * 0.35;
+    } else {
+      // Drift gently upward if baseline network RTT genuinely increases
+      this.baselineRttMs += (sample - this.baselineRttMs) * 0.04;
+    }
   }
 
   consumeNetTelemetry(): NetTelemetrySnapshot {
@@ -208,6 +259,7 @@ export class ArenaScene {
       rxHz: Math.round(this.netRxCount / elapsedSec),
       dtRecvAvgMs: this.netDtRecvSamples > 0 ? this.netDtRecvSumMs / this.netDtRecvSamples : 0,
       dtRecvMaxMs: this.netDtRecvMaxMs,
+      dtSrvMaxMs: this.netDtSrvMaxMs,
       errPosMax: this.netErrPosMax,
       errDegMax: this.netErrDegMax,
       yawLagDeg,
@@ -219,6 +271,7 @@ export class ArenaScene {
     this.netDtRecvSumMs = 0;
     this.netDtRecvSamples = 0;
     this.netDtRecvMaxMs = 0;
+    this.netDtSrvMaxMs = 0;
     this.netErrPosMax = 0;
     this.netErrDegMax = 0;
     this.netExtrapSumMs = 0;
@@ -256,7 +309,12 @@ export class ArenaScene {
       for (const c of this.cycles.values()) {
         c.errTimeMs += pauseDurationMs;
       }
+      for (const inp of this.pendingInputs) {
+        inp.clientTimeMs += pauseDurationMs;
+      }
       this.hasServerClockSync = false;
+      this.netLastRxMs = 0;
+      this.netLastSrvMs = 0;
       this.lastFrameMs = nowMs;
     }
   }
@@ -264,12 +322,16 @@ export class ArenaScene {
   enterLobbyView(): void {
     this.paused = false;
     this.cameraMode = 'lobby';
+    this.pendingInputs.length = 0;
     this.clearRoundObjects();
   }
 
   resetRound(cycles: CycleState[], barriers: BarrierPoint[], localIsAlive: boolean): void {
     this.clearRoundObjects();
     this.hasServerClockSync = false;
+    this.pendingInputs.length = 0;
+    this.netLastRxMs = 0;
+    this.netLastSrvMs = 0;
 
     for (const state of cycles) {
       this.upsertCycle(state, true, 0, performance.now());
@@ -298,7 +360,12 @@ export class ArenaScene {
         this.netDtRecvSamples++;
         if (dtRecv > this.netDtRecvMaxMs) this.netDtRecvMaxMs = dtRecv;
       }
+      if (this.netLastSrvMs > 0 && serverTimeMs > this.netLastSrvMs) {
+        const dtSrv = serverTimeMs - this.netLastSrvMs;
+        if (dtSrv > this.netDtSrvMaxMs) this.netDtSrvMaxMs = dtSrv;
+      }
       this.netLastRxMs = clientNowMs;
+      this.netLastSrvMs = serverTimeMs;
     }
     const sampleOffset = serverTimeMs - clientNowMs;
     if (!this.hasServerClockSync || Math.abs(sampleOffset - this.serverClockOffsetMs) > 500) {
@@ -445,11 +512,40 @@ export class ArenaScene {
     visual.snapZ = state.z;
     visual.snapHeading = state.heading;
     visual.snapTargetYaw = state.targetYaw;
+    visual.snapBoosting = state.boosting;
+    visual.snapBoostRemaining = state.boostRemaining;
+    visual.snapBoostCooldown = state.boostCooldown;
+    visual.snapLastInputSeq = state.lastInputSeq ?? 0;
     visual.snapServerTimeMs = serverTimeMs;
     visual.moving = !immediate && state.alive;
     visual.alive = state.alive;
     visual.boosting = state.boosting;
     visual.boostRemaining = state.boostRemaining;
+
+    // Discard acknowledged local inputs AFTER sampling `prevAtPacket` and BEFORE reconciling `proj`
+    if (
+      state.playerId === this.localPlayerId &&
+      typeof state.lastInputSeq === 'number' &&
+      state.lastInputSeq > 0
+    ) {
+      let ackedAtMs: number | null = null;
+      let pruneCount = 0;
+      while (
+        pruneCount < this.pendingInputs.length &&
+        this.pendingInputs[pruneCount]!.seq <= state.lastInputSeq
+      ) {
+        if (this.pendingInputs[pruneCount]!.seq === state.lastInputSeq) {
+          ackedAtMs = this.pendingInputs[pruneCount]!.clientTimeMs;
+        }
+        pruneCount++;
+      }
+      if (pruneCount > 0) {
+        this.pendingInputs.splice(0, pruneCount);
+      }
+      if (ackedAtMs !== null) {
+        this.recordRttSample(clientNowMs - ackedAtMs);
+      }
+    }
 
     if (immediate || isNew || !state.alive) {
       visual.x = state.x;
@@ -486,11 +582,18 @@ export class ArenaScene {
         if (errPos > this.netErrPosMax) this.netErrPosMax = errPos;
         if (errDeg > this.netErrDegMax) this.netErrDegMax = errDeg;
         const extrapMs =
-          THREE.MathUtils.clamp(
-            (clientNowMs + this.serverClockOffsetMs - visual.snapServerTimeMs) / 1000,
-            0,
-            MAX_EXTRAPOLATION_SEC,
-          ) * 1000;
+          state.playerId === this.localPlayerId
+            ? THREE.MathUtils.clamp(
+                this.baselineRttMs +
+                  Math.max(0, clientNowMs + this.serverClockOffsetMs - visual.snapServerTimeMs),
+                0,
+                MAX_LOCAL_PREDICTION_MS,
+              )
+            : THREE.MathUtils.clamp(
+                (clientNowMs + this.serverClockOffsetMs - visual.snapServerTimeMs) / 1000,
+                0,
+                MAX_EXTRAPOLATION_SEC,
+              ) * 1000;
         this.netExtrapSumMs += extrapMs;
         this.netExtrapSamples++;
       }
@@ -580,6 +683,10 @@ export class ArenaScene {
       snapZ: 0,
       snapHeading: 0,
       snapTargetYaw: 0,
+      snapBoosting: false,
+      snapBoostRemaining: 0,
+      snapBoostCooldown: 0,
+      snapLastInputSeq: 0,
       snapServerTimeMs: 0,
       moving: false,
       alive: true,
@@ -743,6 +850,73 @@ export class ArenaScene {
       return { x: c.snapX, z: c.snapZ, heading: c.snapHeading };
     }
 
+    // Local player: sequence-numbered Client-Side Prediction + Server Reconciliation
+    if (c.playerId === this.localPlayerId) {
+      const snapAgeMs = THREE.MathUtils.clamp(
+        nowMs + this.serverClockOffsetMs - c.snapServerTimeMs,
+        0,
+        MAX_LOCAL_PREDICTION_MS,
+      );
+      const leadMs = THREE.MathUtils.clamp(
+        this.baselineRttMs + snapAgeMs,
+        0,
+        MAX_LOCAL_PREDICTION_MS,
+      );
+      if (leadMs <= 0) {
+        return { x: c.snapX, z: c.snapZ, heading: c.snapHeading };
+      }
+
+      const sim: CycleKinematics = {
+        x: c.snapX,
+        z: c.snapZ,
+        heading: c.snapHeading,
+        targetYaw: c.snapTargetYaw,
+        boosting: c.snapBoosting,
+        boostRemaining: c.snapBoostRemaining,
+        boostCooldown: c.snapBoostCooldown,
+      };
+
+      const advanceSegment = (segMs: number, boostReq: boolean) => {
+        let remainingSec = segMs / 1000;
+        let first = true;
+        while (remainingSec > 1e-6) {
+          const stepSec = Math.min(remainingSec, 1 / 60);
+          stepCycleKinematics(sim, stepSec, first && boostReq);
+          first = false;
+          remainingSec -= stepSec;
+        }
+      };
+
+      let cursorMs = nowMs - leadMs;
+      let pendingBoost = false;
+
+      for (let i = 0; i < this.pendingInputs.length; i++) {
+        const inp = this.pendingInputs[i]!;
+        if (inp.clientTimeMs <= cursorMs) {
+          sim.targetYaw = inp.targetYaw;
+          if (inp.boostPressed) pendingBoost = true;
+        } else if (inp.clientTimeMs < nowMs) {
+          advanceSegment(inp.clientTimeMs - cursorMs, pendingBoost);
+          pendingBoost = inp.boostPressed;
+          cursorMs = inp.clientTimeMs;
+          sim.targetYaw = inp.targetYaw;
+        } else {
+          break;
+        }
+      }
+
+      if (nowMs > cursorMs) {
+        advanceSegment(nowMs - cursorMs, pendingBoost);
+      }
+
+      return {
+        x: THREE.MathUtils.clamp(sim.x, -ARENA_PLAYABLE_HALF, ARENA_PLAYABLE_HALF),
+        z: THREE.MathUtils.clamp(sim.z, -ARENA_PLAYABLE_HALF, ARENA_PLAYABLE_HALF),
+        heading: sim.heading,
+      };
+    }
+
+    // Remote players: server-authoritative kinematic dead-reckoning
     const elapsedRealSec = THREE.MathUtils.clamp(
       (nowMs + this.serverClockOffsetMs - c.snapServerTimeMs) / 1000,
       0,
@@ -757,8 +931,7 @@ export class ArenaScene {
       c.boosting && c.boostRemaining > 0
         ? CYCLE_BASE_SPEED * TURBO_SPEED_MULTIPLIER
         : CYCLE_BASE_SPEED;
-    const desiredYaw = c.playerId === this.localPlayerId ? this.localYaw : c.snapTargetYaw;
-    const deltaYaw = shortestAngleDelta(c.snapHeading, desiredYaw);
+    const deltaYaw = shortestAngleDelta(c.snapHeading, c.snapTargetYaw);
     const turnTime = Math.min(dtGame, Math.abs(deltaYaw) / CYCLE_TURN_RATE_RAD);
     const straightTime = dtGame - turnTime;
 

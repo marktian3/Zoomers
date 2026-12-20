@@ -221,6 +221,7 @@ export function App() {
   const localAliveRef = useRef<boolean>(false);
   const localYawRef = useRef<number>(0);
   const lastSentYawRef = useRef<number | null>(null);
+  const inputSeqRef = useRef<number>(0);
   const netTxInputCountRef = useRef<number>(0);
   const netRttRef = useRef<{ lastMs: number | null; maxMs: number }>({ lastMs: null, maxMs: 0 });
   const netDebugHudRef = useRef<HTMLPreElement | null>(null);
@@ -647,17 +648,15 @@ export function App() {
         setConnectionState('connected');
         setErrorMessage(null);
 
-        // Keep WebSocket alive across Cloudflare Tunnel (~100s idle timeout);
-        // sample every 2s when ?debug=net is active for live RTT measurement.
+        // Keep WebSocket alive across Cloudflare Tunnel (~100s idle timeout) and calibrate baseline RTT;
+        // sample every 2s when ?debug=net is active for live RTT diagnostics.
         const sendPing = () => {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'ping', clientTime: Date.now() } satisfies ClientMessage));
           }
         };
-        if (NET_DEBUG_ENABLED) {
-          sendPing();
-        }
-        pingInterval = window.setInterval(sendPing, NET_DEBUG_ENABLED ? 2000 : 25000);
+        sendPing();
+        pingInterval = window.setInterval(sendPing, NET_DEBUG_ENABLED ? 2000 : 15000);
       });
 
       ws.addEventListener('close', () => {
@@ -706,6 +705,7 @@ export function App() {
             const amAlive = Boolean(meCycle?.alive);
             localAliveRef.current = amAlive;
             audioRef.current?.setDriveState(false, false);
+            inputSeqRef.current = 0;
             if (meCycle) {
               localYawRef.current = meCycle.heading;
               lastSentYawRef.current = meCycle.heading;
@@ -815,8 +815,9 @@ export function App() {
             break;
           }
           case 'pong': {
+            const rtt = Math.max(0, Date.now() - message.clientTime);
+            sceneRef.current?.recordRttSample(rtt);
             if (NET_DEBUG_ENABLED) {
-              const rtt = Math.max(0, Date.now() - message.clientTime);
               netRttRef.current.lastMs = rtt;
               if (rtt > netRttRef.current.maxMs) {
                 netRttRef.current.maxMs = rtt;
@@ -1007,11 +1008,14 @@ export function App() {
       }
 
       lastSentYawRef.current = currentYaw;
+      const seq = ++inputSeqRef.current;
+      sceneRef.current?.recordLocalInput(seq, currentYaw, boostPressed, performance.now());
       if (NET_DEBUG_ENABLED) {
         netTxInputCountRef.current += 1;
       }
       sendMessage({
         type: 'player_input',
+        seq,
         targetYaw: currentYaw,
         boostPressed,
       });
@@ -1055,14 +1059,14 @@ export function App() {
         `NET DEBUG  build ${__BUILD_SHA__}\n` +
         `RTT     ${rttText}\n` +
         `FPS     ${t.fps}  RX ${t.rxHz}/s  TX ${txHz}/s\n` +
-        `PKT GAP avg ${t.dtRecvAvgMs.toFixed(1)}ms  max ${t.dtRecvMaxMs.toFixed(1)}ms\n` +
+        `PKT GAP rx ${t.dtRecvAvgMs.toFixed(1)}/${t.dtRecvMaxMs.toFixed(1)}ms  srv ${t.dtSrvMaxMs.toFixed(1)}ms\n` +
         `ERR     pos ${t.errPosMax.toFixed(3)}u  hdg ${t.errDegMax.toFixed(1)}°\n` +
-        `TURN    lag ${t.yawLagDeg.toFixed(1)}°  extrap ${t.extrapAvgMs.toFixed(0)}ms`;
+        `TURN    lag ${t.yawLagDeg.toFixed(1)}°  lead ${t.extrapAvgMs.toFixed(0)}ms`;
 
       tick++;
       if (tick % 4 === 0 && roomPhaseRef.current === 'playing') {
         console.log(
-          `[net] build=${__BUILD_SHA__} rtt=${lastMs ?? -1}ms(max=${maxMs}) fps=${t.fps} rx=${t.rxHz}Hz tx=${txHz}Hz gap=${t.dtRecvAvgMs.toFixed(1)}/${t.dtRecvMaxMs.toFixed(1)}ms errPos=${t.errPosMax.toFixed(3)}u errHdg=${t.errDegMax.toFixed(1)}deg yawLag=${t.yawLagDeg.toFixed(1)}deg extrap=${t.extrapAvgMs.toFixed(0)}ms`,
+          `[net] build=${__BUILD_SHA__} rtt=${lastMs ?? -1}ms(max=${maxMs}) fps=${t.fps} rx=${t.rxHz}Hz tx=${txHz}Hz gap=${t.dtRecvAvgMs.toFixed(1)}/${t.dtRecvMaxMs.toFixed(1)}ms srvMax=${t.dtSrvMaxMs.toFixed(1)}ms errPos=${t.errPosMax.toFixed(3)}u errHdg=${t.errDegMax.toFixed(1)}deg yawLag=${t.yawLagDeg.toFixed(1)}deg lead=${t.extrapAvgMs.toFixed(0)}ms`,
         );
       }
     }, 500);

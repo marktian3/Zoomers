@@ -33,6 +33,7 @@ export interface CycleState {
   boosting: boolean;
   boostRemaining: number; // game-seconds remaining in active boost
   boostCooldown: number; // game-seconds until Turbo Boost is ready again (0 = ready)
+  lastInputSeq?: number; // highest player_input seq processed by server for this cycle
 }
 
 export interface BarrierPoint {
@@ -67,7 +68,7 @@ export type ClientMessage =
   | { type: 'set_paused'; paused: boolean }
   | { type: 'return_to_lobby' }
   | { type: 'leave_room' }
-  | { type: 'player_input'; targetYaw: number; boostPressed: boolean }
+  | { type: 'player_input'; seq?: number; targetYaw: number; boostPressed: boolean }
   | { type: 'ping'; clientTime: number };
 
 export type ServerMessage =

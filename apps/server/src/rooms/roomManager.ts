@@ -285,7 +285,12 @@ export class RoomManager {
     this.broadcast(room, { type: 'room_updated', room: this.toSnapshot(room) });
   }
 
-  handlePlayerInput(socket: SocketLike, targetYaw: number, boostPressed: boolean): void {
+  handlePlayerInput(
+    socket: SocketLike,
+    targetYaw: number,
+    boostPressed: boolean,
+    seq?: number,
+  ): void {
     const ctx = this.getContext(socket);
     if (!ctx) return;
 
@@ -299,6 +304,9 @@ export class RoomManager {
     cycle.targetYaw = normalizeAngle(targetYaw);
     if (boostPressed) {
       cycle.boostRequested = true;
+    }
+    if (typeof seq === 'number' && Number.isFinite(seq) && seq > cycle.lastInputSeq) {
+      cycle.lastInputSeq = seq;
     }
   }
 

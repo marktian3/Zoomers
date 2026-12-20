@@ -77,7 +77,7 @@ wss.on('connection', (socket, req) => {
         roomManager.leaveRoom(socket);
         break;
       case 'player_input':
-        roomManager.handlePlayerInput(socket, message.targetYaw, message.boostPressed);
+        roomManager.handlePlayerInput(socket, message.targetYaw, message.boostPressed, message.seq);
         break;
       case 'ping': {
         const pong: ServerMessage = {

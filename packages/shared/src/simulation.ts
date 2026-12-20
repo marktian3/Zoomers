@@ -13,11 +13,22 @@ import {
 } from './constants.js';
 import type { BarrierPoint, CycleState, EliminationReason } from './protocol.js';
 
+export interface CycleKinematics {
+  x: number;
+  z: number;
+  heading: number;
+  targetYaw: number;
+  boosting: boolean;
+  boostRemaining: number;
+  boostCooldown: number;
+}
+
 export interface SimCycle extends CycleState {
   prevX: number;
   prevZ: number;
   nextBarrierTimer: number; // game-seconds until next barrier spawns
   boostRequested: boolean;
+  lastInputSeq: number;
 }
 
 export interface SimCollision {
@@ -77,6 +88,55 @@ export function distSqPointToSegment(
 }
 
 /**
+ * Advances a single cycle's deterministic kinematics (boost timers, turning, and forward motion)
+ * by `dtRealSec` real seconds. Shared by the authoritative server tick and client-side prediction.
+ */
+export function stepCycleKinematics(
+  cycle: CycleKinematics,
+  dtRealSec: number,
+  boostRequested = false,
+): void {
+  if (dtRealSec <= 0) return;
+
+  const dtGame = dtRealSec * SIM_SPEED_MULTIPLIER;
+
+  // Tick down boost cooldown
+  if (cycle.boostCooldown > 0) {
+    cycle.boostCooldown = Math.max(0, cycle.boostCooldown - dtGame);
+  }
+
+  // Activate Turbo Boost if requested and off cooldown
+  if (boostRequested && cycle.boostCooldown <= 0) {
+    cycle.boosting = true;
+    cycle.boostRemaining = TURBO_DURATION_GAME_SEC;
+    cycle.boostCooldown = TURBO_COOLDOWN_GAME_SEC;
+  }
+
+  // Tick down active boost duration
+  if (cycle.boosting) {
+    cycle.boostRemaining -= dtGame;
+    if (cycle.boostRemaining <= 0) {
+      cycle.boosting = false;
+      cycle.boostRemaining = 0;
+    }
+  }
+
+  // Turn smoothly toward targetYaw at max angular turn rate
+  const deltaAngle = shortestAngleDelta(cycle.heading, cycle.targetYaw);
+  const maxTurn = CYCLE_TURN_RATE_RAD * dtGame;
+  if (Math.abs(deltaAngle) <= maxTurn) {
+    cycle.heading = normalizeAngle(cycle.targetYaw);
+  } else {
+    cycle.heading = normalizeAngle(cycle.heading + Math.sign(deltaAngle) * maxTurn);
+  }
+
+  // Advance forward continuously
+  const speed = cycle.boosting ? CYCLE_BASE_SPEED * TURBO_SPEED_MULTIPLIER : CYCLE_BASE_SPEED;
+  cycle.x += Math.cos(cycle.heading) * speed * dtGame;
+  cycle.z += Math.sin(cycle.heading) * speed * dtGame;
+}
+
+/**
  * Creates a fresh round simulation with players spawned evenly on a ring
  * around center facing outward, with Turbo Boost starting at 50% cooldown.
  */
@@ -113,6 +173,7 @@ export function createRoundSimulation(playerIds: string[]): RoundSimulation {
       boostCooldown: TURBO_INITIAL_COOLDOWN_GAME_SEC,
       nextBarrierTimer: BARRIER_SPAWN_INTERVAL_GAME_SEC,
       boostRequested: false,
+      lastInputSeq: 0,
     });
   });
 
@@ -152,41 +213,9 @@ export function stepSimulation(sim: RoundSimulation, dtRealSec: number): StepRes
     cycle.prevX = cycle.x;
     cycle.prevZ = cycle.z;
 
-    // Tick down boost cooldown
-    if (cycle.boostCooldown > 0) {
-      cycle.boostCooldown = Math.max(0, cycle.boostCooldown - dtGame);
-    }
-
-    // Activate Turbo Boost if requested and off cooldown
-    if (cycle.boostRequested && cycle.boostCooldown <= 0) {
-      cycle.boosting = true;
-      cycle.boostRemaining = TURBO_DURATION_GAME_SEC;
-      cycle.boostCooldown = TURBO_COOLDOWN_GAME_SEC;
-    }
+    const boostRequested = cycle.boostRequested;
     cycle.boostRequested = false;
-
-    // Tick down active boost duration
-    if (cycle.boosting) {
-      cycle.boostRemaining -= dtGame;
-      if (cycle.boostRemaining <= 0) {
-        cycle.boosting = false;
-        cycle.boostRemaining = 0;
-      }
-    }
-
-    // Turn smoothly toward targetYaw at max angular turn rate
-    const deltaAngle = shortestAngleDelta(cycle.heading, cycle.targetYaw);
-    const maxTurn = CYCLE_TURN_RATE_RAD * dtGame;
-    if (Math.abs(deltaAngle) <= maxTurn) {
-      cycle.heading = normalizeAngle(cycle.targetYaw);
-    } else {
-      cycle.heading = normalizeAngle(cycle.heading + Math.sign(deltaAngle) * maxTurn);
-    }
-
-    // Advance forward continuously
-    const speed = cycle.boosting ? CYCLE_BASE_SPEED * TURBO_SPEED_MULTIPLIER : CYCLE_BASE_SPEED;
-    cycle.x += Math.cos(cycle.heading) * speed * dtGame;
-    cycle.z += Math.sin(cycle.heading) * speed * dtGame;
+    stepCycleKinematics(cycle, dtRealSec, boostRequested);
   }
 
   // 2. Check collisions (border, head-on cycle collisions, and barrier collisions)
@@ -310,5 +339,6 @@ export function serializeCycleState(cycle: SimCycle): CycleState {
     boosting: cycle.boosting,
     boostRemaining: cycle.boostRemaining,
     boostCooldown: cycle.boostCooldown,
+    lastInputSeq: cycle.lastInputSeq,
   };
 }
