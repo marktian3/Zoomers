@@ -1264,6 +1264,16 @@ button:disabled {
   gap: 10px;
 }
 
+.settings-build-footer {
+  margin: 14px 0 0;
+  text-align: center;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
+  color: rgba(140, 175, 215, 0.62);
+}
+
 /* Mobile & Compact Viewport Adjustments */
 @media (max-width: 768px) {
   .hud-overlay {

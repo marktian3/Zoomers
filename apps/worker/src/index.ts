@@ -1,6 +1,11 @@
 import type { ClientMessage, ServerMessage } from '@zoomers/shared';
 import { RoomManager, type SocketLike } from '../../server/src/rooms/roomManager.js';
 
+declare const __BUILD_SHA__: string | undefined;
+
+const BUILD_SHA =
+  typeof __BUILD_SHA__ === 'string' && __BUILD_SHA__.length > 0 ? __BUILD_SHA__ : 'dev';
+
 export interface Env {
   ASSETS: Fetcher;
   ZOOMERS_HUB: DurableObjectNamespace;
@@ -15,13 +20,6 @@ export class ZoomersHub implements DurableObject {
 
   fetch(request: Request): Response {
     const url = new URL(request.url);
-
-    if (url.pathname === '/health') {
-      return Response.json({
-        status: 'ok',
-        ...this.roomManager.getStats(),
-      });
-    }
 
     if (url.pathname === '/ws') {
       if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
@@ -119,7 +117,14 @@ export class ZoomersHub implements DurableObject {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === '/ws' || url.pathname === '/health') {
+    if (url.pathname === '/health') {
+      return Response.json({
+        status: 'ok',
+        build: BUILD_SHA,
+      });
+    }
+
+    if (url.pathname === '/ws') {
       const id = env.ZOOMERS_HUB.idFromName(HUB_NAME);
       const stub = env.ZOOMERS_HUB.get(id);
       return stub.fetch(request);

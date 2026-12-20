@@ -2049,6 +2049,8 @@ export function App() {
             </>
           )}
         </div>
+
+        <p className="settings-build-footer">Build {__BUILD_SHA__}</p>
       </dialog>
     </div>
   );

@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import Fastify from 'fastify';
 import { WebSocketServer } from 'ws';
 import type { ClientMessage, ServerMessage } from '@zoomers/shared';
@@ -6,13 +7,25 @@ import { RoomManager } from './rooms/roomManager.js';
 const PORT = Number(process.env.PORT ?? 3001);
 const HOST = process.env.HOST ?? '0.0.0.0';
 
+function resolveBuildSha(): string {
+  const ciSha = process.env.WORKERS_CI_COMMIT_SHA ?? process.env.GITHUB_SHA;
+  if (ciSha) return ciSha.slice(0, 7);
+  try {
+    return execSync('git rev-parse --short HEAD', { encoding: 'utf8' }).trim();
+  } catch {
+    return 'dev';
+  }
+}
+
+const BUILD_SHA = resolveBuildSha();
+
 const app = Fastify({ logger: true });
 const roomManager = new RoomManager();
 
 app.get('/health', async () => {
   return {
     status: 'ok',
-    ...roomManager.getStats(),
+    build: BUILD_SHA,
   };
 });
 
