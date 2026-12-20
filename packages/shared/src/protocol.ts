@@ -95,3 +95,83 @@ export type ServerMessage =
     }
   | { type: 'error'; code: string; message: string }
   | { type: 'pong'; clientTime: number; serverTime: number };
+
+export const MAX_CLIENT_MESSAGE_BYTES = 2048;
+
+/**
+ * Strictly validates an untrusted WebSocket JSON string against the ClientMessage schema.
+ * Returns null for oversized, malformed, non-object, unknown-type, or mistyped payloads.
+ */
+export function parseClientMessage(raw: string): ClientMessage | null {
+  if (raw.length === 0 || raw.length > MAX_CLIENT_MESSAGE_BYTES) {
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  switch (obj.type) {
+    case 'create_room':
+      return typeof obj.playerName === 'string'
+        ? { type: 'create_room', playerName: obj.playerName }
+        : null;
+    case 'start_solo':
+      return typeof obj.playerName === 'string'
+        ? { type: 'start_solo', playerName: obj.playerName }
+        : null;
+    case 'join_room':
+      return typeof obj.code === 'string' && typeof obj.playerName === 'string'
+        ? { type: 'join_room', code: obj.code, playerName: obj.playerName }
+        : null;
+    case 'set_ready':
+      return typeof obj.ready === 'boolean' ? { type: 'set_ready', ready: obj.ready } : null;
+    case 'start_game':
+      return { type: 'start_game' };
+    case 'set_paused':
+      return typeof obj.paused === 'boolean' ? { type: 'set_paused', paused: obj.paused } : null;
+    case 'return_to_lobby':
+      return { type: 'return_to_lobby' };
+    case 'leave_room':
+      return { type: 'leave_room' };
+    case 'player_input': {
+      if (
+        typeof obj.targetYaw !== 'number' ||
+        !Number.isFinite(obj.targetYaw) ||
+        typeof obj.boostPressed !== 'boolean'
+      ) {
+        return null;
+      }
+      if (obj.seq !== undefined) {
+        if (typeof obj.seq !== 'number' || !Number.isInteger(obj.seq) || obj.seq < 0) {
+          return null;
+        }
+        return {
+          type: 'player_input',
+          seq: obj.seq,
+          targetYaw: obj.targetYaw,
+          boostPressed: obj.boostPressed,
+        };
+      }
+      return {
+        type: 'player_input',
+        targetYaw: obj.targetYaw,
+        boostPressed: obj.boostPressed,
+      };
+    }
+    case 'ping':
+      return typeof obj.clientTime === 'number' && Number.isFinite(obj.clientTime)
+        ? { type: 'ping', clientTime: obj.clientTime }
+        : null;
+    default:
+      return null;
+  }
+}

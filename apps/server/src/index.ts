@@ -1,7 +1,11 @@
 import { execSync } from 'node:child_process';
 import Fastify from 'fastify';
 import { WebSocketServer } from 'ws';
-import type { ClientMessage, ServerMessage } from '@zoomers/shared';
+import {
+  MAX_CLIENT_MESSAGE_BYTES,
+  parseClientMessage,
+  type ServerMessage,
+} from '@zoomers/shared';
 import { RoomManager } from './rooms/roomManager.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
@@ -32,62 +36,65 @@ app.get('/health', async () => {
 const wss = new WebSocketServer({
   server: app.server,
   path: '/ws',
+  maxPayload: MAX_CLIENT_MESSAGE_BYTES,
 });
 
 wss.on('connection', (socket, req) => {
   req.socket.setNoDelay(true);
 
   socket.on('message', (raw) => {
-    let message: ClientMessage;
-    try {
-      message = JSON.parse(raw.toString()) as ClientMessage;
-    } catch {
+    const message = parseClientMessage(raw.toString());
+    if (!message) {
       const errorMsg: ServerMessage = {
         type: 'error',
-        code: 'INVALID_JSON',
+        code: 'INVALID_MESSAGE',
         message: 'Malformed message payload.',
       };
       socket.send(JSON.stringify(errorMsg));
       return;
     }
 
-    switch (message.type) {
-      case 'create_room':
-        roomManager.createRoom(socket, message.playerName);
-        break;
-      case 'start_solo':
-        roomManager.startSolo(socket, message.playerName);
-        break;
-      case 'join_room':
-        roomManager.joinRoom(socket, message.code, message.playerName);
-        break;
-      case 'set_ready':
-        roomManager.setReady(socket, message.ready);
-        break;
-      case 'start_game':
-        roomManager.startGame(socket);
-        break;
-      case 'set_paused':
-        roomManager.setPaused(socket, message.paused);
-        break;
-      case 'return_to_lobby':
-        roomManager.returnToLobby(socket);
-        break;
-      case 'leave_room':
-        roomManager.leaveRoom(socket);
-        break;
-      case 'player_input':
-        roomManager.handlePlayerInput(socket, message.targetYaw, message.boostPressed, message.seq);
-        break;
-      case 'ping': {
-        const pong: ServerMessage = {
-          type: 'pong',
-          clientTime: message.clientTime,
-          serverTime: Date.now(),
-        };
-        socket.send(JSON.stringify(pong));
-        break;
+    try {
+      switch (message.type) {
+        case 'create_room':
+          roomManager.createRoom(socket, message.playerName);
+          break;
+        case 'start_solo':
+          roomManager.startSolo(socket, message.playerName);
+          break;
+        case 'join_room':
+          roomManager.joinRoom(socket, message.code, message.playerName);
+          break;
+        case 'set_ready':
+          roomManager.setReady(socket, message.ready);
+          break;
+        case 'start_game':
+          roomManager.startGame(socket);
+          break;
+        case 'set_paused':
+          roomManager.setPaused(socket, message.paused);
+          break;
+        case 'return_to_lobby':
+          roomManager.returnToLobby(socket);
+          break;
+        case 'leave_room':
+          roomManager.leaveRoom(socket);
+          break;
+        case 'player_input':
+          roomManager.handlePlayerInput(socket, message.targetYaw, message.boostPressed, message.seq);
+          break;
+        case 'ping': {
+          const pong: ServerMessage = {
+            type: 'pong',
+            clientTime: message.clientTime,
+            serverTime: Date.now(),
+          };
+          socket.send(JSON.stringify(pong));
+          break;
+        }
       }
+    } catch (err) {
+      app.log.error({ err }, 'Unhandled error while processing WebSocket message');
     }
   });
 

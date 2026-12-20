@@ -151,7 +151,7 @@ export class RoomManager {
   joinRoom(socket: SocketLike, rawCode: string, rawName: string): void {
     this.leaveCurrentRoom(socket);
 
-    const code = rawCode.trim().toUpperCase();
+    const code = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
     const room = this.rooms.get(code);
     if (!room || room.isSoloOnly) {
       this.send(socket, {
@@ -655,7 +655,7 @@ export class RoomManager {
   }
 
   private sanitizeName(raw: string, fallback: string): string {
-    const trimmed = raw.trim().slice(0, 18);
+    const trimmed = typeof raw === 'string' ? raw.trim().slice(0, 18) : '';
     return trimmed.length > 0 ? trimmed : fallback;
   }
 

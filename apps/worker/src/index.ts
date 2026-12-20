@@ -1,4 +1,4 @@
-import type { ClientMessage, ServerMessage } from '@zoomers/shared';
+import { parseClientMessage, type ServerMessage } from '@zoomers/shared';
 import { RoomManager, type SocketLike } from '../../server/src/rooms/roomManager.js';
 
 declare const __BUILD_SHA__: string | undefined;
@@ -48,61 +48,63 @@ export class ZoomersHub implements DurableObject {
 
       server.addEventListener('message', (event) => {
         if (typeof event.data !== 'string') return;
-        let message: ClientMessage;
-        try {
-          message = JSON.parse(event.data) as ClientMessage;
-        } catch {
+        const message = parseClientMessage(event.data);
+        if (!message) {
           const errorMsg: ServerMessage = {
             type: 'error',
-            code: 'INVALID_JSON',
+            code: 'INVALID_MESSAGE',
             message: 'Malformed message payload.',
           };
           socket.send(JSON.stringify(errorMsg));
           return;
         }
 
-        switch (message.type) {
-          case 'create_room':
-            this.roomManager.createRoom(socket, message.playerName);
-            break;
-          case 'start_solo':
-            this.roomManager.startSolo(socket, message.playerName);
-            break;
-          case 'join_room':
-            this.roomManager.joinRoom(socket, message.code, message.playerName);
-            break;
-          case 'set_ready':
-            this.roomManager.setReady(socket, message.ready);
-            break;
-          case 'start_game':
-            this.roomManager.startGame(socket);
-            break;
-          case 'set_paused':
-            this.roomManager.setPaused(socket, message.paused);
-            break;
-          case 'return_to_lobby':
-            this.roomManager.returnToLobby(socket);
-            break;
-          case 'leave_room':
-            this.roomManager.leaveRoom(socket);
-            break;
-          case 'player_input':
-            this.roomManager.handlePlayerInput(
-              socket,
-              message.targetYaw,
-              message.boostPressed,
-              message.seq,
-            );
-            break;
-          case 'ping': {
-            const pong: ServerMessage = {
-              type: 'pong',
-              clientTime: message.clientTime,
-              serverTime: Date.now(),
-            };
-            socket.send(JSON.stringify(pong));
-            break;
+        try {
+          switch (message.type) {
+            case 'create_room':
+              this.roomManager.createRoom(socket, message.playerName);
+              break;
+            case 'start_solo':
+              this.roomManager.startSolo(socket, message.playerName);
+              break;
+            case 'join_room':
+              this.roomManager.joinRoom(socket, message.code, message.playerName);
+              break;
+            case 'set_ready':
+              this.roomManager.setReady(socket, message.ready);
+              break;
+            case 'start_game':
+              this.roomManager.startGame(socket);
+              break;
+            case 'set_paused':
+              this.roomManager.setPaused(socket, message.paused);
+              break;
+            case 'return_to_lobby':
+              this.roomManager.returnToLobby(socket);
+              break;
+            case 'leave_room':
+              this.roomManager.leaveRoom(socket);
+              break;
+            case 'player_input':
+              this.roomManager.handlePlayerInput(
+                socket,
+                message.targetYaw,
+                message.boostPressed,
+                message.seq,
+              );
+              break;
+            case 'ping': {
+              const pong: ServerMessage = {
+                type: 'pong',
+                clientTime: message.clientTime,
+                serverTime: Date.now(),
+              };
+              socket.send(JSON.stringify(pong));
+              break;
+            }
           }
+        } catch (err) {
+          console.error('Unhandled error while processing WebSocket message', err);
         }
       });
 
