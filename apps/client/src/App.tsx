@@ -773,7 +773,6 @@ export function App() {
             if (ev.victimId === playerIdRef.current) {
               localAliveRef.current = false;
               audioRef.current?.playElimination({ isLocal: true });
-              releaseLock();
               resetSteerControl();
               if (touchEnabledRef.current) {
                 navigator.vibrate?.([35, 25, 45]);
@@ -854,7 +853,7 @@ export function App() {
       }
       socketRef.current = null;
     };
-  }, [updateTurboHud, releaseLock, resetSteerControl, resetClientRoomState]);
+  }, [updateTurboHud, resetSteerControl, resetClientRoomState]);
 
   // Pointer lock, mouse steering, left-click boost, keyboard, ESC menu, and 60Hz input sender
   useEffect(() => {
