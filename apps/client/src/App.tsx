@@ -68,6 +68,9 @@ const BOOST_TAP_STEER_DEADBAND_PX = 10; // Prevents accidental yaw twitch on sta
 const INPUT_YAW_EPSILON_RAD = 0.002; // ~0.11 deg threshold for delta-only player_input sends
 const BOOST_RING_RADIUS = 38;
 const BOOST_RING_CIRCUMFERENCE = 2 * Math.PI * BOOST_RING_RADIUS;
+const NET_DEBUG_ENABLED =
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).get('debug') === 'net';
 
 function clampSetting(value: unknown, min: number, max: number, fallback: number): number {
   const num = typeof value === 'number' ? value : Number(value);
@@ -218,6 +221,9 @@ export function App() {
   const localAliveRef = useRef<boolean>(false);
   const localYawRef = useRef<number>(0);
   const lastSentYawRef = useRef<number | null>(null);
+  const netTxInputCountRef = useRef<number>(0);
+  const netRttRef = useRef<{ lastMs: number | null; maxMs: number }>({ lastMs: null, maxMs: 0 });
+  const netDebugHudRef = useRef<HTMLPreElement | null>(null);
   const pendingBoostRef = useRef<boolean>(false);
   const keysHeldRef = useRef<{ left: boolean; right: boolean }>({ left: false, right: false });
   const activeSteerPointerRef = useRef<ActiveSteerPointer | null>(null);
@@ -545,6 +551,7 @@ export function App() {
       };
     }
     const arenaScene = new ArenaScene(canvasRef.current);
+    arenaScene.setNetDebug(NET_DEBUG_ENABLED);
     sceneRef.current = arenaScene;
     return () => {
       arenaScene.dispose();
@@ -640,12 +647,17 @@ export function App() {
         setConnectionState('connected');
         setErrorMessage(null);
 
-        // Keep WebSocket alive across Cloudflare Tunnel (~100s idle timeout)
-        pingInterval = window.setInterval(() => {
+        // Keep WebSocket alive across Cloudflare Tunnel (~100s idle timeout);
+        // sample every 2s when ?debug=net is active for live RTT measurement.
+        const sendPing = () => {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'ping', clientTime: Date.now() } satisfies ClientMessage));
           }
-        }, 25000);
+        };
+        if (NET_DEBUG_ENABLED) {
+          sendPing();
+        }
+        pingInterval = window.setInterval(sendPing, NET_DEBUG_ENABLED ? 2000 : 25000);
       });
 
       ws.addEventListener('close', () => {
@@ -802,8 +814,16 @@ export function App() {
             }
             break;
           }
-          case 'pong':
+          case 'pong': {
+            if (NET_DEBUG_ENABLED) {
+              const rtt = Math.max(0, Date.now() - message.clientTime);
+              netRttRef.current.lastMs = rtt;
+              if (rtt > netRttRef.current.maxMs) {
+                netRttRef.current.maxMs = rtt;
+              }
+            }
             break;
+          }
         }
       });
     };
@@ -987,6 +1007,9 @@ export function App() {
       }
 
       lastSentYawRef.current = currentYaw;
+      if (NET_DEBUG_ENABLED) {
+        netTxInputCountRef.current += 1;
+      }
       sendMessage({
         type: 'player_input',
         targetYaw: currentYaw,
@@ -1005,6 +1028,47 @@ export function App() {
       window.clearInterval(intervalId);
     };
   }, [requestLock, openSettings, sendMessage]);
+
+  // Optional ?debug=net HUD updater (direct DOM textContent writes, zero React re-renders)
+  useEffect(() => {
+    if (!NET_DEBUG_ENABLED) return;
+    let tick = 0;
+    let lastSampleMs = performance.now();
+
+    const id = window.setInterval(() => {
+      const el = netDebugHudRef.current;
+      const scene = sceneRef.current;
+      if (!el || !scene) return;
+
+      const now = performance.now();
+      const elapsedSec = Math.max(0.05, (now - lastSampleMs) / 1000);
+      lastSampleMs = now;
+
+      const txHz = Math.round(netTxInputCountRef.current / elapsedSec);
+      netTxInputCountRef.current = 0;
+
+      const t = scene.consumeNetTelemetry();
+      const { lastMs, maxMs } = netRttRef.current;
+      const rttText = lastMs === null ? '--' : `${lastMs}ms (max ${maxMs}ms)`;
+
+      el.textContent =
+        `NET DEBUG  build ${__BUILD_SHA__}\n` +
+        `RTT     ${rttText}\n` +
+        `FPS     ${t.fps}  RX ${t.rxHz}/s  TX ${txHz}/s\n` +
+        `PKT GAP avg ${t.dtRecvAvgMs.toFixed(1)}ms  max ${t.dtRecvMaxMs.toFixed(1)}ms\n` +
+        `ERR     pos ${t.errPosMax.toFixed(3)}u  hdg ${t.errDegMax.toFixed(1)}°\n` +
+        `TURN    lag ${t.yawLagDeg.toFixed(1)}°  extrap ${t.extrapAvgMs.toFixed(0)}ms`;
+
+      tick++;
+      if (tick % 4 === 0 && roomPhaseRef.current === 'playing') {
+        console.log(
+          `[net] build=${__BUILD_SHA__} rtt=${lastMs ?? -1}ms(max=${maxMs}) fps=${t.fps} rx=${t.rxHz}Hz tx=${txHz}Hz gap=${t.dtRecvAvgMs.toFixed(1)}/${t.dtRecvMaxMs.toFixed(1)}ms errPos=${t.errPosMax.toFixed(3)}u errHdg=${t.errDegMax.toFixed(1)}deg yawLag=${t.yawLagDeg.toFixed(1)}deg extrap=${t.extrapAvgMs.toFixed(0)}ms`,
+        );
+      }
+    }, 500);
+
+    return () => window.clearInterval(id);
+  }, []);
 
   const currentPlayer = room?.players.find((p) => p.id === playerId) ?? null;
   const inMatch = room !== null && room.phase !== 'lobby';
@@ -1261,6 +1325,8 @@ export function App() {
   return (
     <div className="viewport">
       <canvas ref={canvasRef} className="arena-canvas" />
+
+      {NET_DEBUG_ENABLED && <pre ref={netDebugHudRef} className="net-debug-hud" aria-hidden="true" />}
 
       {/* Lobby / Room Creation */}
       {(!room || room.phase === 'lobby') && (

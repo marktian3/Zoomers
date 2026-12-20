@@ -24,6 +24,17 @@ import {
 
 export type SceneCameraMode = 'lobby' | 'chase' | 'spectate_transition' | 'spectate';
 
+export interface NetTelemetrySnapshot {
+  fps: number;
+  rxHz: number;
+  dtRecvAvgMs: number;
+  dtRecvMaxMs: number;
+  errPosMax: number;
+  errDegMax: number;
+  yawLagDeg: number;
+  extrapAvgMs: number;
+}
+
 interface VisualCycle {
   playerId: string;
   group: THREE.Group;
@@ -112,6 +123,20 @@ export class ArenaScene {
   private animationFrameId: number | null = null;
   private lastFrameMs = performance.now();
 
+  // Optional ?debug=net telemetry (zero work when disabled)
+  private netDebugEnabled = false;
+  private netFrameCount = 0;
+  private netRxCount = 0;
+  private netLastRxMs = 0;
+  private netDtRecvSumMs = 0;
+  private netDtRecvSamples = 0;
+  private netDtRecvMaxMs = 0;
+  private netErrPosMax = 0;
+  private netErrDegMax = 0;
+  private netExtrapSumMs = 0;
+  private netExtrapSamples = 0;
+  private netLastConsumeMs = performance.now();
+
   constructor(private readonly canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({
       canvas,
@@ -161,6 +186,45 @@ export class ArenaScene {
 
   setLocalPlayer(playerId: string | null): void {
     this.localPlayerId = playerId;
+  }
+
+  setNetDebug(enabled: boolean): void {
+    this.netDebugEnabled = enabled;
+    this.netLastConsumeMs = performance.now();
+    this.netLastRxMs = 0;
+  }
+
+  consumeNetTelemetry(): NetTelemetrySnapshot {
+    const now = performance.now();
+    const elapsedSec = Math.max(0.05, (now - this.netLastConsumeMs) / 1000);
+    const local = this.localPlayerId ? this.cycles.get(this.localPlayerId) : null;
+    const yawLagDeg =
+      local && local.alive
+        ? (Math.abs(shortestAngleDelta(local.snapHeading, this.localYaw)) * 180) / Math.PI
+        : 0;
+
+    const snapshot: NetTelemetrySnapshot = {
+      fps: Math.round(this.netFrameCount / elapsedSec),
+      rxHz: Math.round(this.netRxCount / elapsedSec),
+      dtRecvAvgMs: this.netDtRecvSamples > 0 ? this.netDtRecvSumMs / this.netDtRecvSamples : 0,
+      dtRecvMaxMs: this.netDtRecvMaxMs,
+      errPosMax: this.netErrPosMax,
+      errDegMax: this.netErrDegMax,
+      yawLagDeg,
+      extrapAvgMs: this.netExtrapSamples > 0 ? this.netExtrapSumMs / this.netExtrapSamples : 0,
+    };
+
+    this.netFrameCount = 0;
+    this.netRxCount = 0;
+    this.netDtRecvSumMs = 0;
+    this.netDtRecvSamples = 0;
+    this.netDtRecvMaxMs = 0;
+    this.netErrPosMax = 0;
+    this.netErrDegMax = 0;
+    this.netExtrapSumMs = 0;
+    this.netExtrapSamples = 0;
+    this.netLastConsumeMs = now;
+    return snapshot;
   }
 
   setPlayerColors(colors: Record<string, string>): void {
@@ -226,6 +290,16 @@ export class ArenaScene {
 
   applyGameState(cycles: CycleState[], serverTimeMs: number): void {
     const clientNowMs = performance.now();
+    if (this.netDebugEnabled) {
+      this.netRxCount++;
+      if (this.netLastRxMs > 0) {
+        const dtRecv = clientNowMs - this.netLastRxMs;
+        this.netDtRecvSumMs += dtRecv;
+        this.netDtRecvSamples++;
+        if (dtRecv > this.netDtRecvMaxMs) this.netDtRecvMaxMs = dtRecv;
+      }
+      this.netLastRxMs = clientNowMs;
+    }
     const sampleOffset = serverTimeMs - clientNowMs;
     if (!this.hasServerClockSync || Math.abs(sampleOffset - this.serverClockOffsetMs) > 500) {
       this.serverClockOffsetMs = sampleOffset;
@@ -404,6 +478,21 @@ export class ArenaScene {
         visual.errZ = 0;
         visual.errHeading = 0;
         visual.errTimeMs = clientNowMs;
+      }
+
+      if (this.netDebugEnabled && state.playerId === this.localPlayerId) {
+        const errPos = Math.hypot(errX, errZ);
+        const errDeg = (Math.abs(visual.errHeading) * 180) / Math.PI;
+        if (errPos > this.netErrPosMax) this.netErrPosMax = errPos;
+        if (errDeg > this.netErrDegMax) this.netErrDegMax = errDeg;
+        const extrapMs =
+          THREE.MathUtils.clamp(
+            (clientNowMs + this.serverClockOffsetMs - visual.snapServerTimeMs) / 1000,
+            0,
+            MAX_EXTRAPOLATION_SEC,
+          ) * 1000;
+        this.netExtrapSumMs += extrapMs;
+        this.netExtrapSamples++;
       }
     }
 
@@ -861,6 +950,10 @@ export class ArenaScene {
       this.animationFrameId = requestAnimationFrame(render);
       const dt = Math.min((nowMs - this.lastFrameMs) / 1000, 0.05);
       this.lastFrameMs = nowMs;
+
+      if (this.netDebugEnabled) {
+        this.netFrameCount++;
+      }
 
       if (!this.paused) {
         this.updateCycles(dt, nowMs);

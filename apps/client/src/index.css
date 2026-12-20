@@ -1274,6 +1274,25 @@ button:disabled {
   color: rgba(140, 175, 215, 0.62);
 }
 
+.net-debug-hud {
+  position: fixed;
+  left: max(14px, env(safe-area-inset-left, 0px));
+  bottom: max(14px, env(safe-area-inset-bottom, 0px));
+  z-index: 40;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(0, 240, 255, 0.35);
+  background: rgba(4, 10, 24, 0.82);
+  color: #9ff7ff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  white-space: pre;
+  pointer-events: none;
+  user-select: none;
+}
+
 /* Mobile & Compact Viewport Adjustments */
 @media (max-width: 768px) {
   .hud-overlay {
