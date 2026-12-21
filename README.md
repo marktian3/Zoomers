@@ -44,3 +44,16 @@ proxy can group multiple users under one IP. Configure trusted client addressing
 before scaling a proxied Node deployment.
 
 Run `npm test -w @zoomers/shared` for rate-limit and lifecycle tests.
+
+## Multiplayer availability
+
+A create or join action starts a WebSocket handshake. Each attempt has a five-second
+deadline. Failed handshakes can retry three times, waiting a random 0.5–1, 1–2,
+then 2–4 seconds. Cancel or Play Solo stops pending attempts. After sending a room
+request the client waits up to eight seconds for confirmation. Retrying that request
+requires player input because a lost reply can leave the result uncertain.
+
+An unexpected disconnect returns the player to the menu with the previous room
+code filled in. Joining again creates a new player if the room is still open.
+The existing ping timer checks for 30 seconds of server silence. An outage does
+not prevent an already loaded client from starting solo practice.

@@ -23,9 +23,9 @@ import {
 import { ArenaScene } from './engine/ArenaScene';
 import { AudioEngine } from './engine/AudioEngine';
 import { LocalSoloSession } from './engine/LocalSoloSession';
+import { connectMultiplayer, type Admission } from './multiplayer';
 
 type ConnectionState = 'idle' | 'connecting' | 'connected' | 'disconnected';
-type RoomAdmissionMessage = Extract<ClientMessage, { type: 'create_room' | 'join_room' }>;
 
 interface FeedItem {
   id: number;
@@ -217,9 +217,8 @@ export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sceneRef = useRef<ArenaScene | null>(null);
   const audioRef = useRef<AudioEngine | null>(null);
-  const socketRef = useRef<WebSocket | null>(null);
+  const multiplayerRef = useRef<ReturnType<typeof connectMultiplayer> | null>(null);
   const localSoloRef = useRef<LocalSoloSession | null>(null);
-  const pendingAdmissionRef = useRef<RoomAdmissionMessage | null>(null);
   const settingsDialogRef = useRef<HTMLDialogElement | null>(null);
   const victoryDialogRef = useRef<HTMLDialogElement | null>(null);
 
@@ -258,7 +257,8 @@ export function App() {
   const feedSeqRef = useRef<number>(1);
 
   const [connectionState, setConnectionState] = useState<ConnectionState>('idle');
-  const [multiplayerEnabled, setMultiplayerEnabled] = useState(false);
+  const [admission, setAdmission] = useState<Admission | null>(null);
+  const [connectionNotice, setConnectionNotice] = useState('');
   const [playerName, setPlayerName] = useState('');
   const [invitedRoomCode, setInvitedRoomCode] = useState<string | null>(() =>
     parseInviteCodeFromUrl(),
@@ -375,14 +375,20 @@ export function App() {
       return;
     }
 
-    const ws = socketRef.current;
-    if (ws?.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(message));
-    } else if (message.type === 'create_room' || message.type === 'join_room') {
-      pendingAdmissionRef.current = message;
+    if (message.type === 'create_room' || message.type === 'join_room') {
+      setErrorMessage(null);
+      setConnectionNotice('Connecting to multiplayer…');
       setConnectionState('connecting');
-      setMultiplayerEnabled(true);
+      setAdmission(message);
+    } else {
+      multiplayerRef.current?.send(message);
     }
+  }, []);
+
+  const cancelMultiplayer = useCallback(() => {
+    multiplayerRef.current?.dispose();
+    setAdmission(null);
+    setConnectionState('idle');
   }, []);
 
   useEffect(() => () => {
@@ -669,9 +675,7 @@ export function App() {
       case 'room_left': {
         localSoloRef.current?.dispose();
         localSoloRef.current = null;
-        pendingAdmissionRef.current = null;
-        setMultiplayerEnabled(false);
-        setConnectionState('idle');
+        cancelMultiplayer();
         syncRoomParamInUrl(null);
         setInvitedRoomCode(null);
         setRoomCodeInput('');
@@ -791,10 +795,7 @@ export function App() {
         if (limited && (roomPhaseRef.current === 'lobby' || roomPhaseRef.current === 'match_over')) {
           releaseLock();
         }
-        if ((admissionFailed || limited) && playerIdRef.current === null) {
-          setMultiplayerEnabled(false);
-          setConnectionState('idle');
-        }
+        if (playerIdRef.current === null) cancelMultiplayer();
         if (invitedRoomCodeRef.current !== null && admissionFailed) {
           setInvitedRoomCode(null);
           syncRoomParamInUrl(null);
@@ -813,118 +814,37 @@ export function App() {
         break;
       }
     }
-  }, [updateTurboHud, resetSteerControl, resetClientRoomState, releaseLock]);
+  }, [updateTurboHud, resetSteerControl, resetClientRoomState, releaseLock, cancelMultiplayer]);
 
-  // WebSocket lifecycle with StrictMode guard, auto-reconnect, and tunnel keepalive ping
   useEffect(() => {
-    if (!multiplayerEnabled) return;
-
-    let disposed = false;
-    let activeWs: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
-    let pingInterval: number | null = null;
-    let retryAttempt = 0;
-
-    const clearTimers = () => {
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      if (pingInterval !== null) {
-        window.clearInterval(pingInterval);
-        pingInterval = null;
-      }
-    };
-
-    const scheduleReconnect = () => {
-      if (disposed || reconnectTimer !== null) return;
-      const delayMs = Math.min(400 * Math.pow(1.8, retryAttempt), 3000);
-      retryAttempt += 1;
-      reconnectTimer = window.setTimeout(() => {
-        reconnectTimer = null;
-        connect();
-      }, delayMs);
-    };
-
-    const connect = () => {
-      if (disposed || localSoloRef.current) return;
-      clearTimers();
-
-      const ws = new WebSocket(getWsUrl());
-      activeWs = ws;
-      socketRef.current = ws;
-
-      ws.addEventListener('open', () => {
-        if (disposed || activeWs !== ws || localSoloRef.current) return;
-        retryAttempt = 0;
-        setConnectionState('connected');
-        setErrorMessage(null);
-
-        const pendingAdmission = pendingAdmissionRef.current;
-        pendingAdmissionRef.current = null;
-        if (pendingAdmission) ws.send(JSON.stringify(pendingAdmission));
-
-        // Keep WebSocket alive across Cloudflare Tunnel (~100s idle timeout) and calibrate baseline RTT;
-        // sample every 2s when ?debug=net is active for live RTT diagnostics.
-        const sendPing = () => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'ping', clientTime: Date.now() } satisfies ClientMessage));
-          }
-        };
-        sendPing();
-        pingInterval = window.setInterval(sendPing, NET_DEBUG_ENABLED ? 2000 : 15000);
-      });
-
-      ws.addEventListener('close', (event) => {
-        if (disposed || activeWs !== ws || localSoloRef.current) return;
-        if (pingInterval !== null) {
-          window.clearInterval(pingInterval);
-          pingInterval = null;
-        }
-        if (playerIdRef.current !== null) {
+    if (!admission) return;
+    const connection = connectMultiplayer({
+      url: getWsUrl,
+      admission,
+      pingMs: NET_DEBUG_ENABLED ? 2000 : 15000,
+      onRetry: (attempt, total) => {
+        setConnectionNotice(`Retrying multiplayer… Attempt ${attempt} of ${total}.`);
+      },
+      onMessage: (message) => {
+        if (message.type === 'room_joined') setConnectionState('connected');
+        handleServerMessage(message);
+      },
+      onFailure: (reason, code) => {
+        if (code) {
           resetClientRoomState();
-          setErrorMessage(event.reason || 'Disconnected from the room.');
+          setRoomCodeInput(code);
         }
+        setAdmission(null);
         setConnectionState('disconnected');
-        if (pendingAdmissionRef.current) {
-          scheduleReconnect();
-        } else {
-          setMultiplayerEnabled(false);
-        }
-      });
-
-      ws.addEventListener('message', (event) => {
-        if (disposed || activeWs !== ws || localSoloRef.current) return;
-        handleServerMessage(JSON.parse(String(event.data)) as ServerMessage);
-      });
-    };
-
-    // Defer by 0ms so React StrictMode's immediate unmount cancels before opening/aborting a dummy socket
-    reconnectTimer = window.setTimeout(() => {
-      reconnectTimer = null;
-      connect();
-    }, 0);
-
-    const onWakeOrOnline = () => {
-      if (disposed) return;
-      if (!activeWs || activeWs.readyState === WebSocket.CLOSED) {
-        retryAttempt = 0;
-        connect();
-      }
-    };
-    window.addEventListener('online', onWakeOrOnline);
-
+        setErrorMessage(reason);
+      },
+    });
+    multiplayerRef.current = connection;
     return () => {
-      disposed = true;
-      clearTimers();
-      window.removeEventListener('online', onWakeOrOnline);
-      if (activeWs) {
-        activeWs.close();
-        activeWs = null;
-      }
-      socketRef.current = null;
+      connection.dispose();
+      multiplayerRef.current = null;
     };
-  }, [multiplayerEnabled, handleServerMessage, resetClientRoomState]);
+  }, [admission, handleServerMessage, resetClientRoomState]);
 
   // Pointer lock, mouse steering, left-click boost, keyboard, ESC menu, and 60Hz input sender
   useEffect(() => {
@@ -1310,9 +1230,7 @@ export function App() {
     if (!touchEnabledRef.current) {
       requestLock();
     }
-    pendingAdmissionRef.current = null;
-    setMultiplayerEnabled(false);
-    setConnectionState('idle');
+    cancelMultiplayer();
     localSoloRef.current?.dispose();
     const session = new LocalSoloSession(handleServerMessage);
     localSoloRef.current = session;
@@ -1387,9 +1305,7 @@ export function App() {
   );
 
   const handleDismissInvite = () => {
-    pendingAdmissionRef.current = null;
-    setMultiplayerEnabled(false);
-    setConnectionState('idle');
+    cancelMultiplayer();
     setInvitedRoomCode(null);
     setRoomCodeInput('');
     setErrorMessage(null);
@@ -1440,7 +1356,15 @@ export function App() {
               <h1 className="title">Zoomers</h1>
               <p className="subtitle">Survival Arena • First to {WINS_TO_VICTORY} Wins</p>
 
-              {errorMessage && <div className="error-banner">{errorMessage}</div>}
+              {connectionState === 'connecting' && (
+                <div className="connection-notice">
+                  <span role="status">{connectionNotice}</span>
+                  <button type="button" className="btn-link-subtle" onClick={cancelMultiplayer}>
+                    Cancel
+                  </button>
+                </div>
+              )}
+              {errorMessage && <div className="error-banner" role="alert">{errorMessage}</div>}
               {lobbyExpiryWarning}
 
               {!room ? (

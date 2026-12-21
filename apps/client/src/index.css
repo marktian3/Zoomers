@@ -525,6 +525,20 @@ button:disabled {
   font-size: 0.85rem;
 }
 
+.connection-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  color: #9de8ff;
+  font-size: 0.88rem;
+}
+
+.connection-notice .btn-link-subtle {
+  width: auto;
+}
+
 .error-banner {
   margin-bottom: 14px;
   padding: 10px 12px;
