@@ -6,7 +6,7 @@ import {
   parseClientMessage,
   type ServerMessage,
 } from '@zoomers/shared';
-import { RoomManager } from './rooms/roomManager.js';
+import { RoomManager } from '@zoomers/shared/room-manager';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const HOST = process.env.HOST ?? '0.0.0.0';
@@ -60,7 +60,11 @@ wss.on('connection', (socket, req) => {
           roomManager.createRoom(socket, message.playerName);
           break;
         case 'start_solo':
-          roomManager.startSolo(socket, message.playerName);
+          socket.send(JSON.stringify({
+            type: 'error',
+            code: 'SOLO_LOCAL_ONLY',
+            message: 'Solo practice runs locally. Refresh the game to continue.',
+          } satisfies ServerMessage));
           break;
         case 'join_room':
           roomManager.joinRoom(socket, message.code, message.playerName);

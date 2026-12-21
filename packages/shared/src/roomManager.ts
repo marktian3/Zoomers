@@ -19,7 +19,7 @@ import {
   type RoundSimulation,
   type ServerMessage,
   type SimCollision,
-} from '@zoomers/shared';
+} from './index.js';
 
 const SOCKET_OPEN = 1;
 
@@ -107,7 +107,7 @@ export class RoomManager {
     this.leaveCurrentRoom(socket);
 
     const code = this.generateUniqueCode();
-    const playerId = crypto.randomUUID();
+    const playerId = `solo-${code}`;
     const player: ConnectedPlayer = {
       id: playerId,
       name: this.sanitizeName(rawName, 'Rider'),

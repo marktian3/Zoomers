@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./room-manager": {
+      "types": "./dist/roomManager.d.ts",
+      "import": "./dist/roomManager.js"
     }
   },
   "scripts": {

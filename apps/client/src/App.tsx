@@ -22,8 +22,10 @@ import {
 } from '@zoomers/shared';
 import { ArenaScene } from './engine/ArenaScene';
 import { AudioEngine } from './engine/AudioEngine';
+import { LocalSoloSession } from './engine/LocalSoloSession';
 
-type ConnectionState = 'connecting' | 'connected' | 'disconnected';
+type ConnectionState = 'idle' | 'connecting' | 'connected' | 'disconnected';
+type RoomAdmissionMessage = Extract<ClientMessage, { type: 'create_room' | 'join_room' }>;
 
 interface FeedItem {
   id: number;
@@ -198,6 +200,8 @@ export function App() {
   const sceneRef = useRef<ArenaScene | null>(null);
   const audioRef = useRef<AudioEngine | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
+  const localSoloRef = useRef<LocalSoloSession | null>(null);
+  const pendingAdmissionRef = useRef<RoomAdmissionMessage | null>(null);
   const settingsDialogRef = useRef<HTMLDialogElement | null>(null);
   const victoryDialogRef = useRef<HTMLDialogElement | null>(null);
 
@@ -235,7 +239,8 @@ export function App() {
   });
   const feedSeqRef = useRef<number>(1);
 
-  const [connectionState, setConnectionState] = useState<ConnectionState>('connecting');
+  const [connectionState, setConnectionState] = useState<ConnectionState>('idle');
+  const [multiplayerEnabled, setMultiplayerEnabled] = useState(false);
   const [playerName, setPlayerName] = useState('');
   const [invitedRoomCode, setInvitedRoomCode] = useState<string | null>(() =>
     parseInviteCodeFromUrl(),
@@ -345,9 +350,24 @@ export function App() {
   }, [resetSteerControl]);
 
   const sendMessage = useCallback((message: ClientMessage) => {
+    if (localSoloRef.current) {
+      localSoloRef.current.send(message);
+      return;
+    }
+
     const ws = socketRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify(message));
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(message));
+    } else if (message.type === 'create_room' || message.type === 'join_room') {
+      pendingAdmissionRef.current = message;
+      setConnectionState('connecting');
+      setMultiplayerEnabled(true);
+    }
+  }, []);
+
+  useEffect(() => () => {
+    localSoloRef.current?.dispose();
+    localSoloRef.current = null;
   }, []);
 
   const updateTurboHud = useCallback(
@@ -605,8 +625,170 @@ export function App() {
     }
   }, [room, releaseLock, resetSteerControl]);
 
+  const handleServerMessage = useCallback((message: ServerMessage) => {
+    switch (message.type) {
+      case 'room_joined': {
+        playerIdRef.current = message.playerId;
+        setPlayerId(message.playerId);
+        setRoom(message.room);
+        setInvitedRoomCode(null);
+        setErrorMessage(null);
+        syncRoomParamInUrl(message.room.isSolo ? null : message.room.code);
+        sceneRef.current?.setLocalPlayer(message.playerId);
+        break;
+      }
+      case 'room_updated': {
+        setRoom(message.room);
+        break;
+      }
+      case 'room_left': {
+        localSoloRef.current?.dispose();
+        localSoloRef.current = null;
+        pendingAdmissionRef.current = null;
+        setMultiplayerEnabled(false);
+        setConnectionState('idle');
+        syncRoomParamInUrl(null);
+        setInvitedRoomCode(null);
+        setRoomCodeInput('');
+        resetClientRoomState();
+        setErrorMessage(null);
+        break;
+      }
+      case 'round_started': {
+        setRoundBanner(null);
+        setKillFeed([]);
+        const meCycle = message.cycles.find((c) => c.playerId === playerIdRef.current);
+        const amAlive = Boolean(meCycle?.alive);
+        localAliveRef.current = amAlive;
+        audioRef.current?.setDriveState(false, false);
+        inputSeqRef.current = 0;
+        if (meCycle) {
+          localYawRef.current = meCycle.heading;
+          lastSentYawRef.current = meCycle.heading;
+          updateTurboHud(meCycle.boostCooldown, meCycle.boosting, meCycle.boostRemaining);
+        } else {
+          lastSentYawRef.current = null;
+        }
+        sceneRef.current?.resetRound(message.cycles, message.barriers, amAlive);
+        break;
+      }
+      case 'countdown_tick': {
+        setCountdown(message.value);
+        audioRef.current?.playCountdown(message.value);
+        if (message.value === 'GO') {
+          roomPhaseRef.current = 'playing';
+          if (localAliveRef.current) {
+            audioRef.current?.setDriveState(true, false);
+          }
+          window.setTimeout(() => {
+            setCountdown((prev) => (prev === 'GO' ? null : prev));
+          }, 600);
+        }
+        break;
+      }
+      case 'game_state': {
+        sceneRef.current?.applyGameState(
+          message.snapshot.cycles,
+          message.snapshot.serverTime,
+        );
+        const meCycle = message.snapshot.cycles.find((c) => c.playerId === playerIdRef.current);
+        if (meCycle) {
+          const prevCooldown = lastBoostStateRef.current.cooldown;
+          const prevBoosting = lastBoostStateRef.current.boosting;
+          localAliveRef.current = meCycle.alive;
+          updateTurboHud(meCycle.boostCooldown, meCycle.boosting, meCycle.boostRemaining);
+
+          const isDriving = roomPhaseRef.current === 'playing' && meCycle.alive;
+          audioRef.current?.setDriveState(isDriving, isDriving && meCycle.boosting);
+          if (isDriving) {
+            if (!prevBoosting && meCycle.boosting) {
+              audioRef.current?.playBoostActivate();
+            } else if (prevCooldown > 0 && meCycle.boostCooldown <= 0 && !meCycle.boosting) {
+              audioRef.current?.playBoostReady();
+            }
+          }
+        }
+        break;
+      }
+      case 'barriers_spawned': {
+        sceneRef.current?.addBarriers(message.barriers);
+        if (
+          localAliveRef.current &&
+          playerIdRef.current !== null &&
+          message.barriers.some((b) => b.ownerId === playerIdRef.current)
+        ) {
+          // Phase-lock the trail pulse LFO to the panes actually appearing on screen
+          audioRef.current?.noteLocalBarrierSpawned();
+        }
+        break;
+      }
+      case 'player_eliminated': {
+        const ev: EliminationEvent = message.event;
+        const id = feedSeqRef.current++;
+        setKillFeed((prev) => [...prev.slice(-3), { id, message: ev.message }]);
+        if (ev.victimId === playerIdRef.current) {
+          localAliveRef.current = false;
+          audioRef.current?.playElimination({ isLocal: true });
+          resetSteerControl();
+          if (touchEnabledRef.current) {
+            navigator.vibrate?.([35, 25, 45]);
+          }
+          sceneRef.current?.triggerDeathToSpectate();
+        } else {
+          const spatial = sceneRef.current?.getRelativeAudioPosition(ev.victimId) ?? {
+            pan: 0,
+            distanceNorm: 0.45,
+          };
+          audioRef.current?.playElimination({ isLocal: false, ...spatial });
+        }
+        break;
+      }
+      case 'round_ended': {
+        resetSteerControl();
+        const isMatchOver = message.matchWinnerIds.length > 0;
+        const myId = playerIdRef.current;
+        const didWin =
+          myId !== null &&
+          (isMatchOver ? message.matchWinnerIds.includes(myId) : message.winnerId === myId);
+        audioRef.current?.playRoundEnd({ didWin, isMatchOver });
+        if (message.winnerName) {
+          setRoundBanner(`${message.winnerName} wins Round ${message.round}!`);
+        } else {
+          setRoundBanner(`Round ${message.round} complete`);
+        }
+        break;
+      }
+      case 'error': {
+        setErrorMessage(message.message);
+        const admissionFailed = message.code === 'ROOM_NOT_FOUND' || message.code === 'ROOM_FULL';
+        if (admissionFailed && playerIdRef.current === null) {
+          setMultiplayerEnabled(false);
+          setConnectionState('idle');
+        }
+        if (invitedRoomCodeRef.current !== null && admissionFailed) {
+          setInvitedRoomCode(null);
+          syncRoomParamInUrl(null);
+        }
+        break;
+      }
+      case 'pong': {
+        const rtt = Math.max(0, Date.now() - message.clientTime);
+        sceneRef.current?.recordRttSample(rtt);
+        if (NET_DEBUG_ENABLED) {
+          netRttRef.current.lastMs = rtt;
+          if (rtt > netRttRef.current.maxMs) {
+            netRttRef.current.maxMs = rtt;
+          }
+        }
+        break;
+      }
+    }
+  }, [updateTurboHud, resetSteerControl, resetClientRoomState]);
+
   // WebSocket lifecycle with StrictMode guard, auto-reconnect, and tunnel keepalive ping
   useEffect(() => {
+    if (!multiplayerEnabled) return;
+
     let disposed = false;
     let activeWs: WebSocket | null = null;
     let reconnectTimer: number | null = null;
@@ -635,7 +817,7 @@ export function App() {
     };
 
     const connect = () => {
-      if (disposed) return;
+      if (disposed || localSoloRef.current) return;
       clearTimers();
 
       const ws = new WebSocket(getWsUrl());
@@ -643,10 +825,14 @@ export function App() {
       socketRef.current = ws;
 
       ws.addEventListener('open', () => {
-        if (disposed || activeWs !== ws) return;
+        if (disposed || activeWs !== ws || localSoloRef.current) return;
         retryAttempt = 0;
         setConnectionState('connected');
         setErrorMessage(null);
+
+        const pendingAdmission = pendingAdmissionRef.current;
+        pendingAdmissionRef.current = null;
+        if (pendingAdmission) ws.send(JSON.stringify(pendingAdmission));
 
         // Keep WebSocket alive across Cloudflare Tunnel (~100s idle timeout) and calibrate baseline RTT;
         // sample every 2s when ?debug=net is active for live RTT diagnostics.
@@ -660,7 +846,7 @@ export function App() {
       });
 
       ws.addEventListener('close', () => {
-        if (disposed || activeWs !== ws) return;
+        if (disposed || activeWs !== ws || localSoloRef.current) return;
         if (pingInterval !== null) {
           window.clearInterval(pingInterval);
           pingInterval = null;
@@ -669,162 +855,16 @@ export function App() {
           resetClientRoomState();
         }
         setConnectionState('disconnected');
-        scheduleReconnect();
+        if (pendingAdmissionRef.current) {
+          scheduleReconnect();
+        } else {
+          setMultiplayerEnabled(false);
+        }
       });
 
       ws.addEventListener('message', (event) => {
-        if (disposed || activeWs !== ws) return;
-        const message = JSON.parse(String(event.data)) as ServerMessage;
-        switch (message.type) {
-          case 'room_joined': {
-            playerIdRef.current = message.playerId;
-            setPlayerId(message.playerId);
-            setRoom(message.room);
-            setInvitedRoomCode(null);
-            setErrorMessage(null);
-            syncRoomParamInUrl(message.room.isSolo ? null : message.room.code);
-            sceneRef.current?.setLocalPlayer(message.playerId);
-            break;
-          }
-          case 'room_updated': {
-            setRoom(message.room);
-            break;
-          }
-          case 'room_left': {
-            syncRoomParamInUrl(null);
-            setInvitedRoomCode(null);
-            setRoomCodeInput('');
-            resetClientRoomState();
-            setErrorMessage(null);
-            break;
-          }
-          case 'round_started': {
-            setRoundBanner(null);
-            setKillFeed([]);
-            const meCycle = message.cycles.find((c) => c.playerId === playerIdRef.current);
-            const amAlive = Boolean(meCycle?.alive);
-            localAliveRef.current = amAlive;
-            audioRef.current?.setDriveState(false, false);
-            inputSeqRef.current = 0;
-            if (meCycle) {
-              localYawRef.current = meCycle.heading;
-              lastSentYawRef.current = meCycle.heading;
-              updateTurboHud(meCycle.boostCooldown, meCycle.boosting, meCycle.boostRemaining);
-            } else {
-              lastSentYawRef.current = null;
-            }
-            sceneRef.current?.resetRound(message.cycles, message.barriers, amAlive);
-            break;
-          }
-          case 'countdown_tick': {
-            setCountdown(message.value);
-            audioRef.current?.playCountdown(message.value);
-            if (message.value === 'GO') {
-              roomPhaseRef.current = 'playing';
-              if (localAliveRef.current) {
-                audioRef.current?.setDriveState(true, false);
-              }
-              window.setTimeout(() => {
-                setCountdown((prev) => (prev === 'GO' ? null : prev));
-              }, 600);
-            }
-            break;
-          }
-          case 'game_state': {
-            sceneRef.current?.applyGameState(
-              message.snapshot.cycles,
-              message.snapshot.serverTime,
-            );
-            const meCycle = message.snapshot.cycles.find((c) => c.playerId === playerIdRef.current);
-            if (meCycle) {
-              const prevCooldown = lastBoostStateRef.current.cooldown;
-              const prevBoosting = lastBoostStateRef.current.boosting;
-              localAliveRef.current = meCycle.alive;
-              updateTurboHud(meCycle.boostCooldown, meCycle.boosting, meCycle.boostRemaining);
-
-              const isDriving = roomPhaseRef.current === 'playing' && meCycle.alive;
-              audioRef.current?.setDriveState(isDriving, isDriving && meCycle.boosting);
-              if (isDriving) {
-                if (!prevBoosting && meCycle.boosting) {
-                  audioRef.current?.playBoostActivate();
-                } else if (prevCooldown > 0 && meCycle.boostCooldown <= 0 && !meCycle.boosting) {
-                  audioRef.current?.playBoostReady();
-                }
-              }
-            }
-            break;
-          }
-          case 'barriers_spawned': {
-            sceneRef.current?.addBarriers(message.barriers);
-            if (
-              localAliveRef.current &&
-              playerIdRef.current !== null &&
-              message.barriers.some((b) => b.ownerId === playerIdRef.current)
-            ) {
-              // Phase-lock the trail pulse LFO to the panes actually appearing on screen
-              audioRef.current?.noteLocalBarrierSpawned();
-            }
-            break;
-          }
-          case 'player_eliminated': {
-            const ev: EliminationEvent = message.event;
-            const id = feedSeqRef.current++;
-            setKillFeed((prev) => [...prev.slice(-3), { id, message: ev.message }]);
-            if (ev.victimId === playerIdRef.current) {
-              localAliveRef.current = false;
-              audioRef.current?.playElimination({ isLocal: true });
-              resetSteerControl();
-              if (touchEnabledRef.current) {
-                navigator.vibrate?.([35, 25, 45]);
-              }
-              sceneRef.current?.triggerDeathToSpectate();
-            } else {
-              const spatial = sceneRef.current?.getRelativeAudioPosition(ev.victimId) ?? {
-                pan: 0,
-                distanceNorm: 0.45,
-              };
-              audioRef.current?.playElimination({ isLocal: false, ...spatial });
-            }
-            break;
-          }
-          case 'round_ended': {
-            resetSteerControl();
-            const isMatchOver = message.matchWinnerIds.length > 0;
-            const myId = playerIdRef.current;
-            const didWin =
-              myId !== null &&
-              (isMatchOver ? message.matchWinnerIds.includes(myId) : message.winnerId === myId);
-            audioRef.current?.playRoundEnd({ didWin, isMatchOver });
-            if (message.winnerName) {
-              setRoundBanner(`${message.winnerName} wins Round ${message.round}!`);
-            } else {
-              setRoundBanner(`Round ${message.round} complete`);
-            }
-            break;
-          }
-          case 'error': {
-            setErrorMessage(message.message);
-            if (
-              invitedRoomCodeRef.current !== null &&
-              (message.code === 'ROOM_NOT_FOUND' || message.code === 'ROOM_FULL')
-            ) {
-              setInvitedRoomCode(null);
-              syncRoomParamInUrl(null);
-            }
-            break;
-          }
-          case 'pong': {
-            const rtt = Math.max(0, Date.now() - message.clientTime);
-            sceneRef.current?.recordRttSample(rtt);
-            if (NET_DEBUG_ENABLED) {
-              netRttRef.current.lastMs = rtt;
-              if (rtt > netRttRef.current.maxMs) {
-                netRttRef.current.maxMs = rtt;
-              }
-            }
-            break;
-          }
-        }
+        if (disposed || activeWs !== ws || localSoloRef.current) return;
+        handleServerMessage(JSON.parse(String(event.data)) as ServerMessage);
       });
     };
 
@@ -853,7 +893,7 @@ export function App() {
       }
       socketRef.current = null;
     };
-  }, [updateTurboHud, resetSteerControl, resetClientRoomState]);
+  }, [multiplayerEnabled, handleServerMessage, resetClientRoomState]);
 
   // Pointer lock, mouse steering, left-click boost, keyboard, ESC menu, and 60Hz input sender
   useEffect(() => {
@@ -1231,7 +1271,13 @@ export function App() {
     if (!touchEnabledRef.current) {
       requestLock();
     }
-    sendMessage({ type: 'start_solo', playerName });
+    pendingAdmissionRef.current = null;
+    setMultiplayerEnabled(false);
+    setConnectionState('idle');
+    localSoloRef.current?.dispose();
+    const session = new LocalSoloSession(handleServerMessage);
+    localSoloRef.current = session;
+    session.start(playerName);
   };
 
   const reportCopyOutcome = useCallback((ok: boolean) => {
@@ -1302,6 +1348,9 @@ export function App() {
   );
 
   const handleDismissInvite = () => {
+    pendingAdmissionRef.current = null;
+    setMultiplayerEnabled(false);
+    setConnectionState('idle');
     setInvitedRoomCode(null);
     setRoomCodeInput('');
     setErrorMessage(null);
@@ -1310,7 +1359,7 @@ export function App() {
 
   const handleInviteJoinSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!invitedRoomCode || connectionState !== 'connected') return;
+    if (!invitedRoomCode || connectionState === 'connecting') return;
     sendMessage({
       type: 'join_room',
       code: invitedRoomCode,
@@ -1335,7 +1384,7 @@ export function App() {
       {(!room || room.phase === 'lobby') && (
         <>
           <div className="status-bar">
-            <span className="pill">Server: {connectionState}</span>
+            <span className="pill">Server: {connectionState === 'idle' ? 'on demand' : connectionState}</span>
             <button
               type="button"
               className="gear-btn"
@@ -1379,7 +1428,7 @@ export function App() {
                     <button
                       type="submit"
                       className="btn-primary"
-                      disabled={connectionState !== 'connected'}
+                      disabled={connectionState === 'connecting'}
                     >
                       Join Room {invitedRoomCode}
                     </button>
@@ -1411,7 +1460,7 @@ export function App() {
                       <button
                         type="button"
                         className="btn-primary"
-                        disabled={connectionState !== 'connected'}
+                        disabled={connectionState === 'connecting'}
                         onClick={() => sendMessage({ type: 'create_room', playerName })}
                       >
                         Create Room
@@ -1419,7 +1468,6 @@ export function App() {
                       <button
                         type="button"
                         className="btn-secondary btn-solo"
-                        disabled={connectionState !== 'connected'}
                         onClick={handleStartSolo}
                       >
                         Play Solo
@@ -1433,7 +1481,7 @@ export function App() {
                       onSubmit={(e) => {
                         e.preventDefault();
                         if (
-                          connectionState !== 'connected' ||
+                          connectionState === 'connecting' ||
                           roomCodeInput.trim().length !== ROOM_CODE_LENGTH
                         ) {
                           return;
@@ -1465,7 +1513,7 @@ export function App() {
                         type="submit"
                         className="btn-secondary"
                         disabled={
-                          connectionState !== 'connected' ||
+                          connectionState === 'connecting' ||
                           roomCodeInput.trim().length !== ROOM_CODE_LENGTH
                         }
                       >

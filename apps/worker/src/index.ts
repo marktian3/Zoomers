@@ -1,5 +1,5 @@
 import { parseClientMessage, type ServerMessage } from '@zoomers/shared';
-import { RoomManager, type SocketLike } from '../../server/src/rooms/roomManager.js';
+import { RoomManager, type SocketLike } from '@zoomers/shared/room-manager';
 
 declare const __BUILD_SHA__: string | undefined;
 
@@ -65,7 +65,11 @@ export class ZoomersHub implements DurableObject {
               this.roomManager.createRoom(socket, message.playerName);
               break;
             case 'start_solo':
-              this.roomManager.startSolo(socket, message.playerName);
+              socket.send(JSON.stringify({
+                type: 'error',
+                code: 'SOLO_LOCAL_ONLY',
+                message: 'Solo practice runs locally. Refresh the game to continue.',
+              } satisfies ServerMessage));
               break;
             case 'join_room':
               this.roomManager.joinRoom(socket, message.code, message.playerName);
