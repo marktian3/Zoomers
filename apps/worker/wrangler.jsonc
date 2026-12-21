@@ -3,6 +3,11 @@
   "name": "zoomers",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-16",
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "enabled": true, "invocation_logs": false }
+  },
   "assets": {
     "directory": "../client/dist",
     "binding": "ASSETS",

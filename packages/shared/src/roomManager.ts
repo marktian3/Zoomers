@@ -22,6 +22,17 @@ import {
   type SimCollision,
 } from './index.js';
 import { actionFor, MessageLimits } from './messageLimits.js';
+import { UsageMonitor, type UsageSummary } from './usage.js';
+
+const encoder = new TextEncoder();
+
+// Server-generated cycle snapshots and barriers contain only ASCII numbers,
+// keys and IDs. Measure other payloads once per broadcast, including Unicode names.
+function payloadBytes(message: ServerMessage, encoded: string): number {
+  return message.type === 'game_state' || message.type === 'barriers_spawned'
+    ? encoded.length
+    : encoder.encode(encoded).length;
+}
 
 const SOCKET_OPEN = 1;
 
@@ -87,8 +98,22 @@ export class RoomManager {
   private readonly lifecycle: RoomLifecycleSettings;
   private readonly socketMembership = new Map<SocketLike, { roomCode: string; playerId: string }>();
 
-  constructor(settings: Partial<RoomLifecycleSettings> = {}) {
+  private readonly usage?: UsageMonitor;
+
+  constructor(
+    settings: Partial<RoomLifecycleSettings> = {},
+    reportUsage?: (summary: UsageSummary) => void,
+  ) {
     this.lifecycle = { ...DEFAULT_ROOM_LIFECYCLE, ...settings };
+    if (reportUsage) {
+      this.usage = new UsageMonitor(() => {
+        let activeMatches = 0;
+        for (const room of this.rooms.values()) {
+          if (room.phase !== 'lobby' && room.phase !== 'match_over') activeMatches++;
+        }
+        return { ...this.getStats(), connections: this.connections.size, activeMatches };
+      }, reportUsage);
+    }
   }
 
   registerConnection(
@@ -107,6 +132,7 @@ export class RoomManager {
       timer: null,
     };
     this.connections.set(socket, connection);
+    this.usage?.connected(now, this.connections.size);
     this.scheduleConnectionCheck(socket, connection);
   }
 
@@ -115,16 +141,24 @@ export class RoomManager {
     const connection = this.connections.get(socket);
     if (!connection || socket.readyState !== SOCKET_OPEN) return;
     const { limits } = connection;
+    const counts = this.usage?.counts;
+    if (counts) counts.incomingMessages++;
     const now = Date.now();
 
     // Limit the complete stream before JSON parsing, including malformed messages.
     if (!limits.allow('overall', now)) {
-      if (!limits.tolerateExcess(now)) this.closeConnection(socket, 'Too many messages.');
+      if (counts) counts.rateLimitedMessages++;
+      if (!limits.tolerateExcess(now)) {
+        if (counts) counts.abuseDisconnects++;
+        this.closeConnection(socket, 'Too many messages.');
+      }
       return;
     }
     const message = raw === null ? null : parseClientMessage(raw);
     if (!message) {
+      if (counts) counts.invalidMessages++;
       if (!limits.allow('invalid', now)) {
+        if (counts) counts.abuseDisconnects++;
         this.closeConnection(socket, 'Too many invalid messages.');
       } else {
         this.send(socket, {
@@ -138,7 +172,9 @@ export class RoomManager {
 
     const action = actionFor(message.type);
     if (!limits.allow(action, now)) {
+      if (counts) counts.rateLimitedMessages++;
       if (!limits.tolerateExcess(now)) {
+        if (counts) counts.abuseDisconnects++;
         this.closeConnection(socket, 'Too many messages.');
       } else if (action !== 'player_input' && action !== 'ping' && limits.notify(now)) {
         this.send(socket, {
@@ -239,6 +275,7 @@ export class RoomManager {
     };
 
     this.rooms.set(code, room);
+    if (this.usage) this.usage.counts.roomsCreated++;
     this.assignPlayer(socket, room, playerId);
     this.refreshRoomExpiry(room);
 
@@ -411,6 +448,7 @@ export class RoomManager {
       p.isAlive = true;
     }
 
+    if (this.usage) this.usage.counts.matchesStarted++;
     this.startNextRound(room);
   }
 
@@ -471,6 +509,7 @@ export class RoomManager {
     const cycle = room.sim.cycles.get(player.id);
     if (!cycle || !cycle.alive) return;
 
+    if (this.usage) this.usage.counts.gameplayInputs++;
     cycle.targetYaw = normalizeAngle(targetYaw);
     if (boostPressed) {
       cycle.boostRequested = true;
@@ -739,7 +778,9 @@ export class RoomManager {
     if (room.phase !== 'playing' || !room.sim) return;
 
     const nowPerf = performance.now();
-    const dtReal = Math.min((nowPerf - room.lastTickPerfMs) / 1000, 0.05);
+    const elapsedMs = nowPerf - room.lastTickPerfMs;
+    this.usage?.tick(elapsedMs);
+    const dtReal = Math.min(elapsedMs / 1000, 0.05);
     room.lastTickPerfMs = nowPerf;
     room.simClockMs += dtReal * 1000;
 
@@ -998,13 +1039,18 @@ export class RoomManager {
   }
 
   private send(socket: SocketLike, message: ServerMessage): void {
-    this.sendEncoded(socket, JSON.stringify(message));
+    const encoded = JSON.stringify(message);
+    this.sendEncoded(socket, encoded, this.usage ? payloadBytes(message, encoded) : 0);
   }
 
-  private sendEncoded(socket: SocketLike, encoded: string): void {
+  private sendEncoded(socket: SocketLike, encoded: string, bytes: number): void {
     if (socket.readyState !== SOCKET_OPEN) return;
     try {
       socket.send(encoded);
+      if (this.usage) {
+        this.usage.counts.outgoingMessages++;
+        this.usage.counts.outgoingPayloadBytes += bytes;
+      }
     } catch {
       // Closing sockets are removed by their transport or connection deadline.
     }
@@ -1012,8 +1058,9 @@ export class RoomManager {
 
   private broadcast(room: Room, message: ServerMessage, excludePlayerId?: string): void {
     const encoded = JSON.stringify(message);
+    const bytes = this.usage ? payloadBytes(message, encoded) : 0;
     for (const player of room.players.values()) {
-      if (player.id !== excludePlayerId) this.sendEncoded(player.socket, encoded);
+      if (player.id !== excludePlayerId) this.sendEncoded(player.socket, encoded, bytes);
     }
   }
 }

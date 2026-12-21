@@ -57,3 +57,34 @@ An unexpected disconnect returns the player to the menu with the previous room
 code filled in. Joining again creates a new player if the room is still open.
 The existing ping timer checks for 30 seconds of server silence. An outage does
 not prevent an already loaded client from starting solo practice.
+
+## Usage monitoring
+
+Search for `multiplayer_usage` in the **Observability** tab of the ZoomersHub
+namespace in Cloudflare's Durable Objects dashboard after deployment. Wrangler
+enables custom logs and disables automatic invocation logs. On Node, filter
+the server's JSON output by the same event name. A log collector can forward
+this output to CloudWatch when hosting on AWS.
+
+Each server reports one summary per minute, starting with the first connection.
+The final window includes sessions that ended before the report, then the timer
+stops while idle. No per-player identifiers or input contents appear in summaries.
+
+- `connections`, `connectedPlayers`, `activeRooms`, and `activeMatches` are
+  end-of-window counts. Connections include sockets waiting for a room.
+  Matches include countdowns, paused test drives and breaks between rounds.
+- `peakConnections`, `connectionsOpened`, `roomsCreated`, `matchesStarted`,
+  `incomingMessages`, `outgoingMessages`, `outgoingPayloadBytes`, `gameplayInputs`,
+  `invalidMessages`, `rateLimitedMessages` and `abuseDisconnects` cover the window.
+  Bytes measure JSON payloads sent to all recipients before transport overhead.
+- `inputsPerSecond` counts applied inputs across all rooms over the full window.
+  `tickRateHz` uses elapsed time between active ticks across rooms and is null
+  without samples. `maxTickGapMs` highlights stalls, including delays beyond
+  the simulation's time-step cap.
+- On Cloudflare, `estimatedDoRequests` adds registered WebSocket connections
+  and incoming application messages divided by 20. This estimate excludes
+  failed upgrades, other operations and any unreported windows on restart.
+  Check Cloudflare's account usage for real quota consumption and duration.
+
+Run `npm test -w @zoomers/client` (Node 22.18+ with TypeScript support)
+and `npm test -w @zoomers/shared` to verify connection handling and monitoring.

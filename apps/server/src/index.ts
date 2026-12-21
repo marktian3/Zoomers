@@ -20,7 +20,9 @@ function resolveBuildSha(): string {
 const BUILD_SHA = resolveBuildSha();
 
 const app = Fastify({ logger: true });
-const roomManager = new RoomManager();
+const roomManager = new RoomManager({}, (summary) => {
+  app.log.info({ ...summary, build: BUILD_SHA });
+});
 
 app.get('/health', async () => {
   return {

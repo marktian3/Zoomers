@@ -13,7 +13,14 @@ export interface Env {
 const HUB_NAME = 'global';
 
 export class ZoomersHub implements DurableObject {
-  private readonly roomManager = new RoomManager();
+  private readonly roomManager = new RoomManager({}, (summary) => {
+    console.log({
+      ...summary,
+      build: BUILD_SHA,
+      // WebSocket upgrades plus 1 request per 20 inbound application messages.
+      estimatedDoRequests: summary.connectionsOpened + summary.incomingMessages / 20,
+    });
+  });
 
   constructor(_state: DurableObjectState, _env: Env) {}
 
@@ -30,20 +37,7 @@ export class ZoomersHub implements DurableObject {
       const server = pair[1];
       server.accept();
 
-      const socket: SocketLike = {
-        get readyState() {
-          return server.readyState;
-        },
-        send(data: string) {
-          if (server.readyState === 1) {
-            try {
-              server.send(data);
-            } catch {
-              // Ignore writes to closing connections
-            }
-          }
-        },
-      };
+      const socket: SocketLike = server;
 
       this.roomManager.registerConnection(
         socket,
