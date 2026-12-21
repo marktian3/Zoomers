@@ -21,6 +21,7 @@ export interface RoomStateSnapshot {
   maxPlayers: number;
   arenaSize: number;
   winnerIds: string[];
+  expiryWarning?: boolean;
 }
 
 export interface CycleState {
@@ -68,13 +69,14 @@ export type ClientMessage =
   | { type: 'set_paused'; paused: boolean }
   | { type: 'return_to_lobby' }
   | { type: 'leave_room' }
+  | { type: 'extend_lobby' }
   | { type: 'player_input'; seq?: number; targetYaw: number; boostPressed: boolean }
   | { type: 'ping'; clientTime: number };
 
 export type ServerMessage =
   | { type: 'room_joined'; playerId: string; room: RoomStateSnapshot }
-  | { type: 'room_updated'; room: RoomStateSnapshot }
-  | { type: 'room_left' }
+  | { type: 'room_updated'; room: RoomStateSnapshot; notice?: string }
+  | { type: 'room_left'; reason?: string }
   | {
       type: 'round_started';
       round: number;
@@ -142,6 +144,8 @@ export function parseClientMessage(raw: string): ClientMessage | null {
       return { type: 'return_to_lobby' };
     case 'leave_room':
       return { type: 'leave_room' };
+    case 'extend_lobby':
+      return { type: 'extend_lobby' };
     case 'player_input': {
       if (
         typeof obj.targetYaw !== 'number' ||

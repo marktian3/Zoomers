@@ -23,6 +23,24 @@ import {
 
 const SOCKET_OPEN = 1;
 
+export const DEFAULT_ROOM_LIFECYCLE = {
+  unassignedTimeoutMs: 10_000,
+  unresponsiveTimeoutMs: 60_000,
+  lobbyTimeoutMs: 10 * 60_000,
+  postMatchTimeoutMs: 5 * 60_000,
+  pausedTestDriveTimeoutMs: 5 * 60_000,
+  warningMs: 60_000,
+};
+
+export type RoomLifecycleSettings = typeof DEFAULT_ROOM_LIFECYCLE;
+
+interface Connection {
+  close: (reason: string) => void;
+  lastSeenAt: number;
+  unassignedSince: number | null;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 export interface SocketLike {
   readonly readyState: number;
   send(data: string): void;
@@ -54,11 +72,53 @@ interface Room {
   timers: Set<ScheduledTimer>;
   lastTickPerfMs: number;
   simClockMs: number;
+  expiryTimer: ReturnType<typeof setTimeout> | null;
+  expiresAt: number | null;
+  expiryWarning: boolean;
 }
 
 export class RoomManager {
   private readonly rooms = new Map<string, Room>();
+  private readonly connections = new Map<SocketLike, Connection>();
+  private readonly lifecycle: RoomLifecycleSettings;
   private readonly socketMembership = new Map<SocketLike, { roomCode: string; playerId: string }>();
+
+  constructor(settings: Partial<RoomLifecycleSettings> = {}) {
+    this.lifecycle = { ...DEFAULT_ROOM_LIFECYCLE, ...settings };
+  }
+
+  registerConnection(socket: SocketLike, close: Connection['close']): void {
+    if (this.connections.has(socket)) return;
+    const now = Date.now();
+    const connection: Connection = {
+      close,
+      lastSeenAt: now,
+      unassignedSince: now,
+      timer: null,
+    };
+    this.connections.set(socket, connection);
+    this.scheduleConnectionCheck(socket, connection);
+  }
+
+  /** Called only for valid incoming client messages. Pings affect connection health alone. */
+  recordMessage(socket: SocketLike): boolean {
+    const connection = this.connections.get(socket);
+    if (!connection) return false;
+    if (this.expireConnectionIfDue(socket, connection)) return false;
+    const room = this.getContext(socket)?.room;
+    if (room && this.expireRoomIfDue(room)) return false;
+    connection.lastSeenAt = Date.now();
+    return true;
+  }
+
+  disconnectConnection(socket: SocketLike): void {
+    const connection = this.connections.get(socket);
+    if (connection) {
+      if (connection.timer !== null) clearTimeout(connection.timer);
+      this.connections.delete(socket);
+    }
+    this.leaveCurrentRoom(socket);
+  }
 
   createRoom(socket: SocketLike, rawName: string): void {
     this.leaveCurrentRoom(socket);
@@ -91,10 +151,14 @@ export class RoomManager {
       timers: new Set(),
       lastTickPerfMs: performance.now(),
       simClockMs: 0,
+      expiryTimer: null,
+      expiresAt: null,
+      expiryWarning: false,
     };
 
     this.rooms.set(code, room);
-    this.socketMembership.set(socket, { roomCode: code, playerId });
+    this.assignPlayer(socket, room, playerId);
+    this.refreshRoomExpiry(room);
 
     this.send(socket, {
       type: 'room_joined',
@@ -134,10 +198,13 @@ export class RoomManager {
       timers: new Set(),
       lastTickPerfMs: performance.now(),
       simClockMs: 0,
+      expiryTimer: null,
+      expiresAt: null,
+      expiryWarning: false,
     };
 
     this.rooms.set(code, room);
-    this.socketMembership.set(socket, { roomCode: code, playerId });
+    this.assignPlayer(socket, room, playerId);
 
     this.send(socket, {
       type: 'room_joined',
@@ -149,11 +216,9 @@ export class RoomManager {
   }
 
   joinRoom(socket: SocketLike, rawCode: string, rawName: string): void {
-    this.leaveCurrentRoom(socket);
-
     const code = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
     const room = this.rooms.get(code);
-    if (!room || room.isSoloOnly) {
+    if (!room || room.isSoloOnly || this.expireRoomIfDue(room)) {
       this.send(socket, {
         type: 'error',
         code: 'ROOM_NOT_FOUND',
@@ -161,6 +226,9 @@ export class RoomManager {
       });
       return;
     }
+
+    const existingPlayer = this.getContext(socket);
+    if (existingPlayer?.room === room) return;
 
     if (room.players.size >= MAX_PLAYERS_PER_ROOM) {
       this.send(socket, {
@@ -171,6 +239,7 @@ export class RoomManager {
       return;
     }
 
+    this.leaveCurrentRoom(socket);
     const playerId = crypto.randomUUID();
     const color = this.pickNextColor(room);
     const inActiveRound = room.phase === 'countdown' || room.phase === 'playing';
@@ -186,7 +255,8 @@ export class RoomManager {
     };
 
     room.players.set(playerId, player);
-    this.socketMembership.set(socket, { roomCode: code, playerId });
+    this.assignPlayer(socket, room, playerId);
+    if (room.phase === 'lobby' || room.phase === 'match_over') this.refreshRoomExpiry(room);
 
     // Auto-resume if host had paused a 1-player lobby test drive before a friend joined
     if (room.isPaused) {
@@ -215,10 +285,21 @@ export class RoomManager {
 
   setReady(socket: SocketLike, ready: boolean): void {
     const ctx = this.getContext(socket);
-    if (!ctx || ctx.room.phase !== 'lobby') return;
+    if (!ctx || ctx.room.phase !== 'lobby' || ctx.player.isReady === ready) return;
 
     ctx.player.isReady = ready;
+    this.refreshRoomExpiry(ctx.room);
     this.broadcast(ctx.room, { type: 'room_updated', room: this.toSnapshot(ctx.room) });
+  }
+
+  extendLobby(socket: SocketLike): void {
+    const ctx = this.getContext(socket);
+    if (!ctx || !ctx.room.expiryWarning) return;
+    const { room } = ctx;
+    if (room.phase !== 'lobby' && room.phase !== 'match_over') return;
+    if (this.expireRoomIfDue(room)) return;
+    this.refreshRoomExpiry(room);
+    this.broadcast(room, { type: 'room_updated', room: this.toSnapshot(room) });
   }
 
   startGame(socket: SocketLike): void {
@@ -270,10 +351,16 @@ export class RoomManager {
     if (!ctx || !ctx.player.isHost) return;
 
     const { room } = ctx;
+    if (room.phase === 'lobby') return;
+    this.resetToLobby(room);
+  }
+
+  private resetToLobby(room: Room, notice?: string): void {
     this.clearRoomTimers(room);
     room.isPaused = false;
     room.phase = 'lobby';
     room.sim = null;
+    room.isSoloPractice = false;
     room.round = 0;
     room.winnerIds = [];
     for (const p of room.players.values()) {
@@ -282,7 +369,8 @@ export class RoomManager {
       p.isReady = p.isHost;
     }
 
-    this.broadcast(room, { type: 'room_updated', room: this.toSnapshot(room) });
+    this.refreshRoomExpiry(room);
+    this.broadcast(room, { type: 'room_updated', room: this.toSnapshot(room), notice });
   }
 
   handlePlayerInput(
@@ -319,7 +407,7 @@ export class RoomManager {
     const membership = this.socketMembership.get(socket);
     if (!membership) return;
 
-    this.socketMembership.delete(socket);
+    this.unassignPlayer(socket);
     const room = this.rooms.get(membership.roomCode);
     if (!room) return;
 
@@ -327,8 +415,7 @@ export class RoomManager {
     room.players.delete(membership.playerId);
 
     if (room.players.size === 0) {
-      this.clearRoomTimers(room);
-      this.rooms.delete(room.code);
+      this.destroyRoom(room);
       return;
     }
 
@@ -340,15 +427,27 @@ export class RoomManager {
       }
     }
 
-    // Eliminate departing player's active cycle if mid-round
-    if (room.sim) {
-      const cycle = room.sim.cycles.get(membership.playerId);
-      if (cycle && cycle.alive) {
-        cycle.alive = false;
-        cycle.boosting = false;
-        this.checkRoundCompletion(room);
-      }
+    // A departing rider can leave a countdown or active round with no participants.
+    const cycle = room.sim?.cycles.get(membership.playerId);
+    if (cycle?.alive) {
+      cycle.alive = false;
+      cycle.boosting = false;
     }
+
+    const livingRiders = Array.from(room.sim?.cycles.values() ?? []).filter((c) => c.alive).length;
+    if (room.phase === 'countdown' && livingRiders < (room.isSoloPractice ? 1 : 2)) {
+      this.resetToLobby(room, 'The round was cancelled because riders left during the countdown.');
+      return;
+    }
+    if (room.phase === 'playing' && livingRiders === 0) {
+      this.resetToLobby(room, 'The other riders left. You can start again when ready.');
+      return;
+    }
+    if (room.phase === 'round_over' && !room.isSoloPractice && room.players.size < 2) {
+      this.resetToLobby(room, 'The other riders left. You can start again when ready.');
+      return;
+    }
+    if (room.phase === 'playing' && cycle) this.checkRoundCompletion(room);
 
     this.broadcast(room, { type: 'room_updated', room: this.toSnapshot(room) });
   }
@@ -360,14 +459,148 @@ export class RoomManager {
     };
   }
 
+  private assignPlayer(socket: SocketLike, room: Room, playerId: string): void {
+    this.socketMembership.set(socket, { roomCode: room.code, playerId });
+    const connection = this.connections.get(socket);
+    if (connection) {
+      connection.unassignedSince = null;
+      this.scheduleConnectionCheck(socket, connection);
+    }
+  }
+
+  private unassignPlayer(socket: SocketLike): void {
+    if (!this.socketMembership.delete(socket)) return;
+    const connection = this.connections.get(socket);
+    if (connection) {
+      connection.unassignedSince = Date.now();
+      this.scheduleConnectionCheck(socket, connection);
+    }
+  }
+
+  private connectionDeadline(connection: Connection): number {
+    return connection.unassignedSince === null
+      ? connection.lastSeenAt + this.lifecycle.unresponsiveTimeoutMs
+      : connection.unassignedSince + this.lifecycle.unassignedTimeoutMs;
+  }
+
+  private scheduleConnectionCheck(socket: SocketLike, connection: Connection): void {
+    if (connection.timer !== null) clearTimeout(connection.timer);
+    const timer = setTimeout(() => {
+      if (this.connections.get(socket) !== connection || connection.timer !== timer) return;
+      connection.timer = null;
+      if (!this.expireConnectionIfDue(socket, connection)) {
+        this.scheduleConnectionCheck(socket, connection);
+      }
+    }, Math.max(0, this.connectionDeadline(connection) - Date.now()));
+    connection.timer = timer;
+  }
+
+  private expireConnectionIfDue(socket: SocketLike, connection: Connection): boolean {
+    if (Date.now() < this.connectionDeadline(connection)) return false;
+    const reason = connection.unassignedSince === null
+      ? 'Connection timed out because the player stopped responding.'
+      : 'Connection timed out while waiting to join a room.';
+    if (connection.unassignedSince === null) {
+      this.send(socket, { type: 'room_left', reason });
+    }
+    this.closeConnection(socket, reason);
+    return true;
+  }
+
+  private closeConnection(socket: SocketLike, reason: string): void {
+    const connection = this.connections.get(socket);
+    this.disconnectConnection(socket);
+    try {
+      connection?.close(reason);
+    } catch {
+      // The transport may already be closed. Its membership and timers are released.
+    }
+  }
+
+  private refreshRoomExpiry(room: Room): void {
+    this.clearRoomExpiry(room);
+    if (room.isSoloOnly) return;
+
+    let timeoutMs: number;
+    if (room.phase === 'lobby') {
+      timeoutMs = this.lifecycle.lobbyTimeoutMs;
+    } else if (room.phase === 'match_over') {
+      timeoutMs = this.lifecycle.postMatchTimeoutMs;
+    } else if (room.isPaused) {
+      timeoutMs = this.lifecycle.pausedTestDriveTimeoutMs;
+    } else {
+      return;
+    }
+    room.expiresAt = Date.now() + timeoutMs;
+    this.scheduleRoomExpiry(room);
+  }
+
+  private scheduleRoomExpiry(room: Room): void {
+    if (room.expiresAt === null) return;
+    const shouldWarn = !room.isPaused && !room.expiryWarning;
+    const nextCheck = shouldWarn ? room.expiresAt - this.lifecycle.warningMs : room.expiresAt;
+    const timer = setTimeout(() => {
+      if (this.rooms.get(room.code) !== room || room.expiryTimer !== timer || room.expiresAt === null) return;
+      room.expiryTimer = null;
+      if (Date.now() >= room.expiresAt) {
+        this.expireRoomIfDue(room);
+        return;
+      }
+      if (shouldWarn && Date.now() >= room.expiresAt - this.lifecycle.warningMs) {
+        room.expiryWarning = true;
+        this.broadcast(room, { type: 'room_updated', room: this.toSnapshot(room) });
+      }
+      this.scheduleRoomExpiry(room);
+    }, Math.max(0, nextCheck - Date.now()));
+    room.expiryTimer = timer;
+  }
+
+  private expireRoomIfDue(room: Room): boolean {
+    if (room.expiresAt === null || Date.now() < room.expiresAt) return false;
+    if (room.isPaused) {
+      this.resetToLobby(room, 'The paused test drive expired. You can start again from the lobby.');
+      return false;
+    }
+    this.destroyRoom(room, 'Your room expired due to inactivity.');
+    return true;
+  }
+
+  private clearRoomExpiry(room: Room): void {
+    if (room.expiryTimer !== null) clearTimeout(room.expiryTimer);
+    room.expiryTimer = null;
+    room.expiresAt = null;
+    room.expiryWarning = false;
+  }
+
+  private destroyRoom(room: Room, reason?: string): void {
+    if (this.rooms.get(room.code) !== room) return;
+    this.clearRoomTimers(room);
+    this.clearRoomExpiry(room);
+    this.rooms.delete(room.code);
+    room.sim = null;
+    const players = Array.from(room.players.values());
+    room.players.clear();
+    for (const player of players) {
+      this.socketMembership.delete(player.socket);
+      if (reason) {
+        this.send(player.socket, { type: 'room_left', reason });
+        this.closeConnection(player.socket, reason);
+      }
+    }
+  }
+
   private startNextRound(room: Room): void {
     this.clearRoomTimers(room);
 
     const playerIds = Array.from(room.players.keys());
-    if (playerIds.length === 0) return;
+    if (playerIds.length === 0) {
+      this.destroyRoom(room);
+      return;
+    }
 
     room.round += 1;
     room.phase = 'countdown';
+    this.refreshRoomExpiry(room);
     room.isSoloPractice = playerIds.length === 1;
 
     for (const p of room.players.values()) {
@@ -401,6 +634,10 @@ export class RoomManager {
 
     this.schedule(room, 3000, () => {
       if (room.phase !== 'countdown' || !room.sim) return;
+      if (!Array.from(room.sim.cycles.values()).some((cycle) => cycle.alive)) {
+        this.resetToLobby(room, 'The round was cancelled because all riders left.');
+        return;
+      }
       room.phase = 'playing';
       room.sim.active = true;
       room.lastTickPerfMs = performance.now();
@@ -454,9 +691,7 @@ export class RoomManager {
       },
     });
 
-    if (collisions.length > 0) {
-      this.checkRoundCompletion(room);
-    }
+    if (collisions.length > 0) this.checkRoundCompletion(room);
   }
 
   private checkRoundCompletion(room: Room): void {
@@ -489,6 +724,7 @@ export class RoomManager {
     if (matchWinners.length > 0) {
       room.phase = 'match_over';
       room.winnerIds = matchWinners;
+      this.refreshRoomExpiry(room);
     } else {
       room.phase = 'round_over';
     }
@@ -504,7 +740,10 @@ export class RoomManager {
 
     if (room.phase === 'round_over') {
       this.schedule(room, ROUND_END_PAUSE_MS, () => {
-        if (room.phase === 'round_over' && room.players.size > 0) {
+        if (room.phase !== 'round_over') return;
+        if (!room.isSoloPractice && room.players.size < 2) {
+          this.resetToLobby(room, 'The other riders left. You can start again when ready.');
+        } else {
           this.startNextRound(room);
         }
       });
@@ -545,7 +784,7 @@ export class RoomManager {
       remainingMs: Math.max(0, delayMs),
       startedAtPerfMs: performance.now(),
       fn: () => {
-        room.timers.delete(entry);
+        if (!room.timers.delete(entry)) return;
         fn();
       },
     };
@@ -559,6 +798,7 @@ export class RoomManager {
     if (room.isPaused === paused) return;
     const nowPerf = performance.now();
     room.isPaused = paused;
+    this.refreshRoomExpiry(room);
 
     if (paused) {
       this.stopTickLoop(room);
@@ -670,22 +910,28 @@ export class RoomManager {
       maxPlayers: MAX_PLAYERS_PER_ROOM,
       arenaSize: room.arenaSize,
       winnerIds: room.winnerIds,
+      expiryWarning: room.expiryWarning,
       players: Array.from(room.players.values(), ({ socket: _socket, ...summary }) => summary),
     };
   }
 
   private send(socket: SocketLike, message: ServerMessage): void {
-    if (socket.readyState === SOCKET_OPEN) {
-      socket.send(JSON.stringify(message));
+    this.sendEncoded(socket, JSON.stringify(message));
+  }
+
+  private sendEncoded(socket: SocketLike, encoded: string): void {
+    if (socket.readyState !== SOCKET_OPEN) return;
+    try {
+      socket.send(encoded);
+    } catch {
+      // Closing sockets are removed by their transport or connection deadline.
     }
   }
 
   private broadcast(room: Room, message: ServerMessage, excludePlayerId?: string): void {
     const encoded = JSON.stringify(message);
     for (const player of room.players.values()) {
-      if (player.id !== excludePlayerId && player.socket.readyState === SOCKET_OPEN) {
-        player.socket.send(encoded);
-      }
+      if (player.id !== excludePlayerId) this.sendEncoded(player.socket, encoded);
     }
   }
 }

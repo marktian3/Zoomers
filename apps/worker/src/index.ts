@@ -46,6 +46,8 @@ export class ZoomersHub implements DurableObject {
         },
       };
 
+      this.roomManager.registerConnection(socket, (reason) => server.close(1008, reason));
+
       server.addEventListener('message', (event) => {
         if (typeof event.data !== 'string') return;
         const message = parseClientMessage(event.data);
@@ -58,6 +60,8 @@ export class ZoomersHub implements DurableObject {
           socket.send(JSON.stringify(errorMsg));
           return;
         }
+
+        if (!this.roomManager.recordMessage(socket)) return;
 
         try {
           switch (message.type) {
@@ -76,6 +80,9 @@ export class ZoomersHub implements DurableObject {
               break;
             case 'set_ready':
               this.roomManager.setReady(socket, message.ready);
+              break;
+            case 'extend_lobby':
+              this.roomManager.extendLobby(socket);
               break;
             case 'start_game':
               this.roomManager.startGame(socket);
@@ -113,10 +120,13 @@ export class ZoomersHub implements DurableObject {
       });
 
       const cleanup = () => {
-        this.roomManager.leaveCurrentRoom(socket);
+        this.roomManager.disconnectConnection(socket);
       };
       server.addEventListener('close', cleanup);
-      server.addEventListener('error', cleanup);
+      server.addEventListener('error', () => {
+        cleanup();
+        if (server.readyState === 1) server.close(1011, 'Connection error');
+      });
 
       return new Response(null, { status: 101, webSocket: client });
     }

@@ -41,6 +41,11 @@ const wss = new WebSocketServer({
 
 wss.on('connection', (socket, req) => {
   req.socket.setNoDelay(true);
+  roomManager.registerConnection(socket, (reason) => {
+    socket.close(1008, reason);
+    const closeDeadline = setTimeout(() => socket.terminate(), 1000);
+    socket.once('close', () => clearTimeout(closeDeadline));
+  });
 
   socket.on('message', (raw) => {
     const message = parseClientMessage(raw.toString());
@@ -53,6 +58,8 @@ wss.on('connection', (socket, req) => {
       socket.send(JSON.stringify(errorMsg));
       return;
     }
+
+    if (!roomManager.recordMessage(socket)) return;
 
     try {
       switch (message.type) {
@@ -71,6 +78,9 @@ wss.on('connection', (socket, req) => {
           break;
         case 'set_ready':
           roomManager.setReady(socket, message.ready);
+          break;
+        case 'extend_lobby':
+          roomManager.extendLobby(socket);
           break;
         case 'start_game':
           roomManager.startGame(socket);
@@ -102,8 +112,10 @@ wss.on('connection', (socket, req) => {
     }
   });
 
-  socket.on('close', () => {
-    roomManager.leaveCurrentRoom(socket);
+  socket.on('close', () => roomManager.disconnectConnection(socket));
+  socket.on('error', () => {
+    roomManager.disconnectConnection(socket);
+    socket.terminate();
   });
 });
 

@@ -337,6 +337,8 @@ export function App() {
     resetSteerControl();
     setPlayerId(null);
     setRoom(null);
+    settingsOpenRef.current = false;
+    setSettingsOpen(false);
     setRoundBanner(null);
     setCountdown(null);
     setKillFeed([]);
@@ -639,6 +641,11 @@ export function App() {
       }
       case 'room_updated': {
         setRoom(message.room);
+        if (message.notice) {
+          setErrorMessage(message.notice);
+          settingsOpenRef.current = false;
+          setSettingsOpen(false);
+        }
         break;
       }
       case 'room_left': {
@@ -651,10 +658,11 @@ export function App() {
         setInvitedRoomCode(null);
         setRoomCodeInput('');
         resetClientRoomState();
-        setErrorMessage(null);
+        setErrorMessage(message.reason ?? null);
         break;
       }
       case 'round_started': {
+        setErrorMessage(null);
         setRoundBanner(null);
         setKillFeed([]);
         const meCycle = message.cycles.find((c) => c.playerId === playerIdRef.current);
@@ -845,7 +853,7 @@ export function App() {
         pingInterval = window.setInterval(sendPing, NET_DEBUG_ENABLED ? 2000 : 15000);
       });
 
-      ws.addEventListener('close', () => {
+      ws.addEventListener('close', (event) => {
         if (disposed || activeWs !== ws || localSoloRef.current) return;
         if (pingInterval !== null) {
           window.clearInterval(pingInterval);
@@ -853,6 +861,7 @@ export function App() {
         }
         if (playerIdRef.current !== null) {
           resetClientRoomState();
+          setErrorMessage(event.reason || 'Disconnected from the room.');
         }
         setConnectionState('disconnected');
         if (pendingAdmissionRef.current) {
@@ -1116,6 +1125,14 @@ export function App() {
   const currentPlayer = room?.players.find((p) => p.id === playerId) ?? null;
   const inMatch = room !== null && room.phase !== 'lobby';
   const isMatchOver = inMatch && room.phase === 'match_over';
+  const lobbyExpiryWarning = room?.expiryWarning ? (
+    <div className="room-expiry-warning" role="status">
+      <span>This room will close soon due to inactivity.</span>
+      <button type="button" className="btn-secondary" onClick={() => sendMessage({ type: 'extend_lobby' })}>
+        Keep Room Open
+      </button>
+    </div>
+  ) : null;
 
   // Sync Match Victory <dialog> top-layer modal state
   useEffect(() => {
@@ -1402,6 +1419,7 @@ export function App() {
               <p className="subtitle">Survival Arena • First to {WINS_TO_VICTORY} Wins</p>
 
               {errorMessage && <div className="error-banner">{errorMessage}</div>}
+              {lobbyExpiryWarning}
 
               {!room ? (
                 invitedRoomCode ? (
@@ -1837,6 +1855,7 @@ export function App() {
         {isMatchOver && room && (
           <>
             <div className="label-small">MATCH COMPLETE</div>
+            {lobbyExpiryWarning}
             <h1
               id={victoryTitleId}
               className="victory-title"
@@ -2103,6 +2122,7 @@ export function App() {
           </button>
         </div>
 
+        {room?.phase === 'lobby' && lobbyExpiryWarning}
         <div className="settings-actions">
           <button
             type="button"
