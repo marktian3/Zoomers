@@ -21,7 +21,7 @@ function setup(t, settings = {}) {
     manager.registerConnection(socket, (reason) => {
       socket.closeReason = reason;
       socket.readyState = 3;
-    });
+    }, 'test');
     return socket;
   };
   const tick = (ms) => t.mock.timers.tick(ms);

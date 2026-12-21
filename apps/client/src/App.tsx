@@ -113,11 +113,29 @@ function detectCoarsePointer(): boolean {
   return Boolean(window.matchMedia?.('(pointer: coarse)').matches);
 }
 
+// Non-secret rate-limit hint. Reuse across retries and reloads in this tab.
+function getTabId(): string {
+  const key = 'zoomers.tabId';
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const id = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  try {
+    const existing = window.sessionStorage.getItem(key);
+    if (existing) return existing;
+    window.sessionStorage.setItem(key, id);
+  } catch {
+    // Storage may be disabled. Keep the in-memory ID for this page.
+  }
+  return id;
+}
+
+let tabId: string | undefined;
 function getWsUrl(): string {
   const configured = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
-  if (configured) return configured;
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws`;
+  const url = new URL(configured || `${protocol}//${window.location.host}/ws`, window.location.href);
+  tabId ??= getTabId();
+  url.searchParams.set('tab', tabId);
+  return url.href;
 }
 
 function parseInviteCodeFromUrl(): string | null {
@@ -769,7 +787,11 @@ export function App() {
       case 'error': {
         setErrorMessage(message.message);
         const admissionFailed = message.code === 'ROOM_NOT_FOUND' || message.code === 'ROOM_FULL';
-        if (admissionFailed && playerIdRef.current === null) {
+        const limited = message.code === 'RATE_LIMITED';
+        if (limited && (roomPhaseRef.current === 'lobby' || roomPhaseRef.current === 'match_over')) {
+          releaseLock();
+        }
+        if ((admissionFailed || limited) && playerIdRef.current === null) {
           setMultiplayerEnabled(false);
           setConnectionState('idle');
         }
@@ -791,7 +813,7 @@ export function App() {
         break;
       }
     }
-  }, [updateTurboHud, resetSteerControl, resetClientRoomState]);
+  }, [updateTurboHud, resetSteerControl, resetClientRoomState, releaseLock]);
 
   // WebSocket lifecycle with StrictMode guard, auto-reconnect, and tunnel keepalive ping
   useEffect(() => {
@@ -1855,6 +1877,7 @@ export function App() {
         {isMatchOver && room && (
           <>
             <div className="label-small">MATCH COMPLETE</div>
+            {errorMessage && <div className="error-banner">{errorMessage}</div>}
             {lobbyExpiryWarning}
             <h1
               id={victoryTitleId}

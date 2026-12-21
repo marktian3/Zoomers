@@ -1,4 +1,3 @@
-import { parseClientMessage, type ServerMessage } from '@zoomers/shared';
 import { RoomManager, type SocketLike } from '@zoomers/shared/room-manager';
 
 declare const __BUILD_SHA__: string | undefined;
@@ -46,74 +45,16 @@ export class ZoomersHub implements DurableObject {
         },
       };
 
-      this.roomManager.registerConnection(socket, (reason) => server.close(1008, reason));
+      this.roomManager.registerConnection(
+        socket,
+        (reason) => server.close(1008, reason),
+        request.headers.get('CF-Connecting-IP') ?? 'unknown',
+        url.searchParams.get('tab'),
+      );
 
       server.addEventListener('message', (event) => {
-        if (typeof event.data !== 'string') return;
-        const message = parseClientMessage(event.data);
-        if (!message) {
-          const errorMsg: ServerMessage = {
-            type: 'error',
-            code: 'INVALID_MESSAGE',
-            message: 'Malformed message payload.',
-          };
-          socket.send(JSON.stringify(errorMsg));
-          return;
-        }
-
-        if (!this.roomManager.recordMessage(socket)) return;
-
         try {
-          switch (message.type) {
-            case 'create_room':
-              this.roomManager.createRoom(socket, message.playerName);
-              break;
-            case 'start_solo':
-              socket.send(JSON.stringify({
-                type: 'error',
-                code: 'SOLO_LOCAL_ONLY',
-                message: 'Solo practice runs locally. Refresh the game to continue.',
-              } satisfies ServerMessage));
-              break;
-            case 'join_room':
-              this.roomManager.joinRoom(socket, message.code, message.playerName);
-              break;
-            case 'set_ready':
-              this.roomManager.setReady(socket, message.ready);
-              break;
-            case 'extend_lobby':
-              this.roomManager.extendLobby(socket);
-              break;
-            case 'start_game':
-              this.roomManager.startGame(socket);
-              break;
-            case 'set_paused':
-              this.roomManager.setPaused(socket, message.paused);
-              break;
-            case 'return_to_lobby':
-              this.roomManager.returnToLobby(socket);
-              break;
-            case 'leave_room':
-              this.roomManager.leaveRoom(socket);
-              break;
-            case 'player_input':
-              this.roomManager.handlePlayerInput(
-                socket,
-                message.targetYaw,
-                message.boostPressed,
-                message.seq,
-              );
-              break;
-            case 'ping': {
-              const pong: ServerMessage = {
-                type: 'pong',
-                clientTime: message.clientTime,
-                serverTime: Date.now(),
-              };
-              socket.send(JSON.stringify(pong));
-              break;
-            }
-          }
+          this.roomManager.handleMessage(socket, typeof event.data === 'string' ? event.data : null);
         } catch (err) {
           console.error('Unhandled error while processing WebSocket message', err);
         }

@@ -99,13 +99,20 @@ export type ServerMessage =
   | { type: 'pong'; clientTime: number; serverTime: number };
 
 export const MAX_CLIENT_MESSAGE_BYTES = 2048;
+const utf8 = new TextEncoder();
 
 /**
  * Strictly validates an untrusted WebSocket JSON string against the ClientMessage schema.
  * Returns null for oversized, malformed, non-object, unknown-type, or mistyped payloads.
  */
 export function parseClientMessage(raw: string): ClientMessage | null {
-  if (raw.length === 0 || raw.length > MAX_CLIENT_MESSAGE_BYTES) {
+  // At most three UTF-8 bytes per UTF-16 code unit. Ordinary gameplay
+  // messages never need a second encoding pass on either transport.
+  if (
+    raw.length === 0 ||
+    raw.length > MAX_CLIENT_MESSAGE_BYTES ||
+    (raw.length * 3 > MAX_CLIENT_MESSAGE_BYTES && utf8.encode(raw).length > MAX_CLIENT_MESSAGE_BYTES)
+  ) {
     return null;
   }
 

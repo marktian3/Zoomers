@@ -10,6 +10,7 @@ import {
   WINS_TO_VICTORY,
   createRoundSimulation,
   normalizeAngle,
+  parseClientMessage,
   serializeCycleState,
   stepSimulation,
   type EliminationEvent,
@@ -20,6 +21,7 @@ import {
   type ServerMessage,
   type SimCollision,
 } from './index.js';
+import { actionFor, MessageLimits } from './messageLimits.js';
 
 const SOCKET_OPEN = 1;
 
@@ -35,6 +37,7 @@ export const DEFAULT_ROOM_LIFECYCLE = {
 export type RoomLifecycleSettings = typeof DEFAULT_ROOM_LIFECYCLE;
 
 interface Connection {
+  limits: ReturnType<MessageLimits['connect']>;
   close: (reason: string) => void;
   lastSeenAt: number;
   unassignedSince: number | null;
@@ -78,6 +81,7 @@ interface Room {
 }
 
 export class RoomManager {
+  private readonly messageLimits = new MessageLimits();
   private readonly rooms = new Map<string, Room>();
   private readonly connections = new Map<SocketLike, Connection>();
   private readonly lifecycle: RoomLifecycleSettings;
@@ -87,10 +91,16 @@ export class RoomManager {
     this.lifecycle = { ...DEFAULT_ROOM_LIFECYCLE, ...settings };
   }
 
-  registerConnection(socket: SocketLike, close: Connection['close']): void {
+  registerConnection(
+    socket: SocketLike,
+    close: Connection['close'],
+    address: string,
+    tabId?: string | null,
+  ): void {
     if (this.connections.has(socket)) return;
     const now = Date.now();
     const connection: Connection = {
+      limits: this.messageLimits.connect(address, tabId),
       close,
       lastSeenAt: now,
       unassignedSince: now,
@@ -100,14 +110,85 @@ export class RoomManager {
     this.scheduleConnectionCheck(socket, connection);
   }
 
+  /** Both transports submit text here, or null for unsupported binary data. */
+  handleMessage(socket: SocketLike, raw: string | null): void {
+    const connection = this.connections.get(socket);
+    if (!connection || socket.readyState !== SOCKET_OPEN) return;
+    const { limits } = connection;
+    const now = Date.now();
+
+    // Limit the complete stream before JSON parsing, including malformed messages.
+    if (!limits.allow('overall', now)) {
+      if (!limits.tolerateExcess(now)) this.closeConnection(socket, 'Too many messages.');
+      return;
+    }
+    const message = raw === null ? null : parseClientMessage(raw);
+    if (!message) {
+      if (!limits.allow('invalid', now)) {
+        this.closeConnection(socket, 'Too many invalid messages.');
+      } else {
+        this.send(socket, {
+          type: 'error',
+          code: 'INVALID_MESSAGE',
+          message: 'Malformed message payload.',
+        });
+      }
+      return;
+    }
+
+    const action = actionFor(message.type);
+    if (!limits.allow(action, now)) {
+      if (!limits.tolerateExcess(now)) {
+        this.closeConnection(socket, 'Too many messages.');
+      } else if (action !== 'player_input' && action !== 'ping' && limits.notify(now)) {
+        this.send(socket, {
+          type: 'error',
+          code: 'RATE_LIMITED',
+          message: 'Too many attempts. Please wait before trying again.',
+        });
+      }
+      return;
+    }
+    if (!this.recordMessage(socket, now)) return;
+
+    switch (message.type) {
+      case 'create_room':
+        return this.createRoom(socket, message.playerName);
+      case 'start_solo':
+        return this.send(socket, {
+          type: 'error',
+          code: 'SOLO_LOCAL_ONLY',
+          message: 'Solo practice runs locally. Refresh the game to continue.',
+        });
+      case 'join_room':
+        return this.joinRoom(socket, message.code, message.playerName);
+      case 'set_ready':
+        return this.setReady(socket, message.ready);
+      case 'extend_lobby':
+        return this.extendLobby(socket);
+      case 'start_game':
+        return this.startGame(socket);
+      case 'set_paused':
+        return this.setPaused(socket, message.paused);
+      case 'return_to_lobby':
+        return this.returnToLobby(socket);
+      case 'leave_room':
+        return this.leaveRoom(socket);
+      case 'player_input':
+        return this.handlePlayerInput(socket, message.targetYaw, message.boostPressed, message.seq);
+      case 'ping':
+        return this.send(socket, { type: 'pong', clientTime: message.clientTime, serverTime: now });
+    }
+  }
+
   /** Called only for valid incoming client messages. Pings affect connection health alone. */
-  recordMessage(socket: SocketLike): boolean {
+  recordMessage(socket: SocketLike, now = Date.now()): boolean {
     const connection = this.connections.get(socket);
     if (!connection) return false;
     if (this.expireConnectionIfDue(socket, connection)) return false;
     const room = this.getContext(socket)?.room;
     if (room && this.expireRoomIfDue(room)) return false;
-    connection.lastSeenAt = Date.now();
+    connection.lastSeenAt = now;
     return true;
   }
 
@@ -115,6 +196,7 @@ export class RoomManager {
     const connection = this.connections.get(socket);
     if (connection) {
       if (connection.timer !== null) clearTimeout(connection.timer);
+      connection.limits.release();
       this.connections.delete(socket);
     }
     this.leaveCurrentRoom(socket);
