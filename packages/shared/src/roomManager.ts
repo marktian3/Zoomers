@@ -1,5 +1,7 @@
 import {
   ARENA_VISUAL_SIZE,
+  DEFAULT_VEHICLE_ACCESS,
+  type VehicleAccess,
   MAX_PLAYERS_PER_ROOM,
   PLAYER_COLORS,
   ROOM_CODE_ALPHABET,
@@ -48,6 +50,7 @@ export const DEFAULT_ROOM_LIFECYCLE = {
 export type RoomLifecycleSettings = typeof DEFAULT_ROOM_LIFECYCLE;
 
 interface Connection {
+  vehicleAccess: VehicleAccess;
   limits: ReturnType<MessageLimits['connect']>;
   close: (reason: string) => void;
   lastSeenAt: number;
@@ -121,10 +124,13 @@ export class RoomManager {
     close: Connection['close'],
     address: string,
     tabId?: string | null,
+    // Resolved by the server, independent of client messages and the untrusted tab ID.
+    vehicleAccess: VehicleAccess = DEFAULT_VEHICLE_ACCESS,
   ): void {
     if (this.connections.has(socket)) return;
     const now = Date.now();
     const connection: Connection = {
+      vehicleAccess,
       limits: this.messageLimits.connect(address, tabId),
       close,
       lastSeenAt: now,
@@ -198,6 +204,36 @@ export class RoomManager {
         });
       case 'join_room':
         return this.joinRoom(socket, message.code, message.playerName);
+      case 'set_color':
+      case 'set_vehicle': {
+        const ctx = this.getContext(socket);
+        if (!ctx || ctx.room.phase !== 'lobby') return;
+        if (message.type === 'set_color') {
+          if (ctx.player.color === message.color) return;
+          for (const player of ctx.room.players.values()) {
+            if (player.color === message.color) {
+              return this.send(socket, {
+                type: 'error',
+                code: 'COLOR_TAKEN',
+                message: 'Another rider just picked that color. Choose an available one.',
+              });
+            }
+          }
+          ctx.player.color = message.color;
+        } else {
+          if (connection.vehicleAccess[message.vehicleId] !== 'available') {
+            return this.send(socket, {
+              type: 'error',
+              code: 'VEHICLE_LOCKED',
+              message: 'This vehicle is locked. Choose an available vehicle.',
+            });
+          }
+          if (ctx.player.vehicleId === message.vehicleId) return;
+          ctx.player.vehicleId = message.vehicleId;
+        }
+        this.refreshRoomExpiry(ctx.room);
+        return this.broadcast(ctx.room, { type: 'room_updated', room: this.toSnapshot(ctx.room) });
+      }
       case 'set_ready':
         return this.setReady(socket, message.ready);
       case 'extend_lobby':
@@ -248,6 +284,7 @@ export class RoomManager {
       name: this.sanitizeName(rawName, 'Host'),
       color: PLAYER_COLORS[0],
       isHost: true,
+      vehicleId: 'classic',
       isReady: true,
       isAlive: true,
       score: 0,
@@ -281,6 +318,7 @@ export class RoomManager {
 
     this.send(socket, {
       type: 'room_joined',
+      vehicleAccess: this.connections.get(socket)?.vehicleAccess,
       playerId,
       room: this.toSnapshot(room),
     });
@@ -296,6 +334,7 @@ export class RoomManager {
       name: this.sanitizeName(rawName, 'Rider'),
       color: PLAYER_COLORS[0],
       isHost: true,
+      vehicleId: 'classic',
       isReady: true,
       isAlive: true,
       score: 0,
@@ -327,6 +366,7 @@ export class RoomManager {
 
     this.send(socket, {
       type: 'room_joined',
+      vehicleAccess: this.connections.get(socket)?.vehicleAccess,
       playerId,
       room: this.toSnapshot(room),
     });
@@ -349,7 +389,8 @@ export class RoomManager {
     const existingPlayer = this.getContext(socket);
     if (existingPlayer?.room === room) return;
 
-    if (room.players.size >= MAX_PLAYERS_PER_ROOM) {
+    const color = this.pickNextColor(room);
+    if (room.players.size >= MAX_PLAYERS_PER_ROOM || !color) {
       this.send(socket, {
         type: 'error',
         code: 'ROOM_FULL',
@@ -360,13 +401,13 @@ export class RoomManager {
 
     this.leaveCurrentRoom(socket);
     const playerId = crypto.randomUUID();
-    const color = this.pickNextColor(room);
     const inActiveRound = room.phase === 'countdown' || room.phase === 'playing';
     const player: ConnectedPlayer = {
       id: playerId,
       name: this.sanitizeName(rawName, `Player ${room.players.size + 1}`),
       color,
       isHost: false,
+      vehicleId: 'classic',
       isReady: false,
       isAlive: !inActiveRound,
       score: 0,
@@ -385,6 +426,7 @@ export class RoomManager {
     const snapshot = this.toSnapshot(room);
     this.send(socket, {
       type: 'room_joined',
+      vehicleAccess: this.connections.get(socket)?.vehicleAccess,
       playerId,
       room: snapshot,
     });
@@ -1011,10 +1053,9 @@ export class RoomManager {
     throw new Error('Unable to allocate unique room code');
   }
 
-  private pickNextColor(room: Room): string {
+  private pickNextColor(room: Room): string | undefined {
     const used = new Set(Array.from(room.players.values(), (p) => p.color));
-    const available = PLAYER_COLORS.find((color) => !used.has(color));
-    return available ?? PLAYER_COLORS[room.players.size % PLAYER_COLORS.length]!;
+    return PLAYER_COLORS.find((color) => !used.has(color));
   }
 
   private sanitizeName(raw: string, fallback: string): string {

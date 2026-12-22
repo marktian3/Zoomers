@@ -62,6 +62,8 @@ type Action = keyof Budgets;
 
 export function actionFor(type: ClientMessage['type']): Action {
   switch (type) {
+    case 'set_color':
+    case 'set_vehicle':
     case 'set_ready':
     case 'extend_lobby':
     case 'set_paused':

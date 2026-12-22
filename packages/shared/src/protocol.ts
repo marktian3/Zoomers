@@ -1,9 +1,33 @@
+import { PLAYER_COLORS } from './constants.js';
+
+export const VEHICLES = {
+  classic: 'Classic',
+  viper: 'Viper',
+  manta: 'Manta',
+  hammerhead: 'Hammerhead',
+} as const;
+export type VehicleId = keyof typeof VEHICLES;
+export type VehicleAccess = {
+  readonly [Id in VehicleId]: Id extends 'classic'
+    ? 'available'
+    : 'available' | 'purchase_required' | 'unavailable';
+};
+
+// New catalog entries need an explicit default. Classic is always the starting vehicle.
+export const DEFAULT_VEHICLE_ACCESS: VehicleAccess = {
+  classic: 'available',
+  viper: 'available',
+  manta: 'available',
+  hammerhead: 'available',
+};
+
 export type RoomPhase = 'lobby' | 'countdown' | 'playing' | 'round_over' | 'match_over';
 
 export interface PlayerSummary {
   id: string;
   name: string;
   color: string;
+  vehicleId: VehicleId;
   isHost: boolean;
   isReady: boolean;
   isAlive: boolean;
@@ -64,6 +88,8 @@ export type ClientMessage =
   | { type: 'create_room'; playerName: string }
   | { type: 'start_solo'; playerName: string }
   | { type: 'join_room'; code: string; playerName: string }
+  | { type: 'set_color'; color: string }
+  | { type: 'set_vehicle'; vehicleId: VehicleId }
   | { type: 'set_ready'; ready: boolean }
   | { type: 'start_game' }
   | { type: 'set_paused'; paused: boolean }
@@ -74,7 +100,12 @@ export type ClientMessage =
   | { type: 'ping'; clientTime: number };
 
 export type ServerMessage =
-  | { type: 'room_joined'; playerId: string; room: RoomStateSnapshot }
+  | {
+      type: 'room_joined';
+      playerId: string;
+      room: RoomStateSnapshot;
+      vehicleAccess?: VehicleAccess;
+    }
   | { type: 'room_updated'; room: RoomStateSnapshot; notice?: string }
   | { type: 'room_left'; reason?: string }
   | {
@@ -140,6 +171,14 @@ export function parseClientMessage(raw: string): ClientMessage | null {
     case 'join_room':
       return typeof obj.code === 'string' && typeof obj.playerName === 'string'
         ? { type: 'join_room', code: obj.code, playerName: obj.playerName }
+        : null;
+    case 'set_color': {
+      const color = PLAYER_COLORS.find((hex) => hex === obj.color);
+      return color ? { type: 'set_color', color } : null;
+    }
+    case 'set_vehicle':
+      return typeof obj.vehicleId === 'string' && Object.hasOwn(VEHICLES, obj.vehicleId)
+        ? { type: 'set_vehicle', vehicleId: obj.vehicleId as VehicleId }
         : null;
     case 'set_ready':
       return typeof obj.ready === 'boolean' ? { type: 'set_ready', ready: obj.ready } : null;
