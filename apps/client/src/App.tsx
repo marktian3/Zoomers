@@ -614,14 +614,9 @@ export function App() {
     audioRef.current?.setTrailPulseEnabled(settings.trailPulse);
   }, [settings.soundVolume, settings.trailPulse]);
 
-  // Sync player color palette into ArenaScene whenever room roster changes
+  // Sync controls and audio whenever room state changes
   useEffect(() => {
     if (!room || !sceneRef.current) return;
-    const colors: Record<string, string> = {};
-    for (const p of room.players) {
-      colors[p.id] = p.color;
-    }
-    sceneRef.current.setPlayerColors(colors);
     roomPhaseRef.current = room.phase;
 
     const me = room.players.find((p) => p.id === playerIdRef.current);
@@ -656,6 +651,7 @@ export function App() {
       case 'room_joined': {
         playerIdRef.current = message.playerId;
         setPlayerId(message.playerId);
+        sceneRef.current?.setPlayers(message.room.players);
         setRoom(message.room);
         setInvitedRoomCode(null);
         setErrorMessage(null);
@@ -664,6 +660,7 @@ export function App() {
         break;
       }
       case 'room_updated': {
+        sceneRef.current?.setPlayers(message.room.players);
         setRoom(message.room);
         if (message.notice) {
           setErrorMessage(message.notice);

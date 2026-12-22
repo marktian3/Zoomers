@@ -1,3 +1,4 @@
+import { createVehicle, type Vehicle } from './vehicles';
 import * as THREE from 'three';
 import {
   ARENA_FLOOR_TILE_SIZE,
@@ -22,6 +23,8 @@ import {
   type BarrierPoint,
   type CycleKinematics,
   type CycleState,
+  type PlayerSummary,
+  type VehicleId,
 } from '@zoomers/shared';
 
 export type SceneCameraMode = 'lobby' | 'chase' | 'spectate_transition' | 'spectate';
@@ -45,12 +48,8 @@ interface PendingLocalInput {
   boostPressed: boolean;
 }
 
-interface VisualCycle {
+interface VisualCycle extends Vehicle {
   playerId: string;
-  group: THREE.Group;
-  bodyMaterials: THREE.MeshStandardMaterial[];
-  flameMesh: THREE.Mesh;
-  color: THREE.Color;
   // Smoothed visual state rendered each frame
   x: number;
   z: number;
@@ -104,7 +103,7 @@ export class ArenaScene {
   private readonly resizeObserver: ResizeObserver;
 
   private readonly cycles = new Map<string, VisualCycle>();
-  private readonly playerColors = new Map<string, string>();
+  private readonly players = new Map<string, PlayerSummary>();
   private readonly explosions: ExplosionParticle[] = [];
 
   // Instanced barriers (single draw call for thousands of trail barrier panels)
@@ -280,14 +279,36 @@ export class ArenaScene {
     return snapshot;
   }
 
-  setPlayerColors(colors: Record<string, string>): void {
-    this.playerColors.clear();
-    for (const [id, hex] of Object.entries(colors)) {
-      this.playerColors.set(id, hex);
-      const existing = this.cycles.get(id);
-      if (existing) {
-        existing.color.set(hex);
-      }
+  setPlayers(players: PlayerSummary[]): void {
+    this.players.clear();
+    for (const player of players) this.players.set(player.id, player);
+  }
+
+  renderVehiclePreview(canvas: HTMLCanvasElement, id: VehicleId, color: string): void {
+    const context = canvas.getContext('2d');
+    if (!context) return;
+    const vehicle = createVehicle(id, color);
+    const preview = new THREE.Scene();
+    const light = new THREE.DirectionalLight(0xffffff, 2.5);
+    light.position.set(3, 5, 2);
+    preview.add(vehicle.group, light, new THREE.HemisphereLight(0xe3f4ff, 0x5979b1, 1.4));
+    const camera = new THREE.OrthographicCamera(-1, 1, 0.6, -0.6, 0.1, 10);
+    camera.position.set(1.6, 1.65, 3);
+    camera.lookAt(0, 0.04, 0);
+    const renderer = this.renderer;
+    const previous = renderer.getViewport(new THREE.Vector4());
+    const source = renderer.domElement;
+    const width = Math.min(canvas.width, source.width, source.height / 0.6);
+    const size = width / renderer.getPixelRatio();
+    try {
+      renderer.setViewport(0, 0, size, size * 0.6);
+      renderer.render(preview, camera);
+      context.drawImage(source, 0, source.height - width * 0.6, width, width * 0.6,
+        0, 0, canvas.width, canvas.height);
+    } finally {
+      renderer.setViewport(previous);
+      renderer.render(this.scene, this.camera);
+      vehicle.dispose();
     }
   }
 
@@ -385,7 +406,7 @@ export class ArenaScene {
       this.upsertCycle(state, false, serverTimeMs, clientNowMs);
 
       if (wasAlive && !state.alive) {
-        const hex = this.playerColors.get(state.playerId) ?? '#00f0ff';
+        const hex = this.players.get(state.playerId)?.color ?? '#00f0ff';
         this.spawnExplosion(state.x, state.z, hex);
 
         if (state.playerId === this.localPlayerId && this.cameraMode === 'chase') {
@@ -409,7 +430,7 @@ export class ArenaScene {
       this.barrierDummy.updateMatrix();
       this.barrierMesh.setMatrixAt(idx, this.barrierDummy.matrix);
 
-      const hex = this.playerColors.get(b.ownerId) ?? '#00f0ff';
+      const hex = this.players.get(b.ownerId)?.color ?? '#00f0ff';
       this.barrierColorTmp.set(hex);
       this.barrierMesh.setColorAt(idx, this.barrierColorTmp);
     }
@@ -463,6 +484,7 @@ export class ArenaScene {
   private clearRoundObjects(): void {
     for (const c of this.cycles.values()) {
       this.scene.remove(c.group);
+      c.dispose();
     }
     this.cycles.clear();
 
@@ -485,7 +507,7 @@ export class ArenaScene {
     let visual = this.cycles.get(state.playerId);
     const isNew = !visual;
     if (!visual) {
-      visual = this.createCycleMesh(state.playerId, this.playerColors.get(state.playerId) ?? '#00f0ff');
+      visual = this.createCycleMesh(state.playerId, this.players.get(state.playerId)?.color ?? '#00f0ff');
       visual.x = state.x;
       visual.z = state.z;
       visual.heading = state.heading;
@@ -608,69 +630,10 @@ export class ArenaScene {
   }
 
   private createCycleMesh(playerId: string, hexColor: string): VisualCycle {
-    const group = new THREE.Group();
-    const color = new THREE.Color(hexColor);
-    const bodyMaterials: THREE.MeshStandardMaterial[] = [];
-
-    // Main aerodynamic dark chassis (nose points along +X)
-    const hullMat = new THREE.MeshStandardMaterial({
-      color: 0x101828,
-      emissive: color,
-      emissiveIntensity: 0.22,
-      roughness: 0.3,
-      metalness: 0.7,
-    });
-    bodyMaterials.push(hullMat);
-
-    const hull = new THREE.Mesh(new THREE.BoxGeometry(0.86, 0.24, 0.42), hullMat);
-    group.add(hull);
-
-    // Tapered glowing nose cone (+X)
-    const glowMat = new THREE.MeshStandardMaterial({
-      color,
-      emissive: color,
-      emissiveIntensity: 1.15,
-      roughness: 0.2,
-      metalness: 0.1,
-    });
-    bodyMaterials.push(glowMat);
-
-    const noseGeo = new THREE.ConeGeometry(0.22, 0.42, 4);
-    noseGeo.rotateZ(-Math.PI / 2);
-    noseGeo.rotateX(Math.PI / 4);
-    const nose = new THREE.Mesh(noseGeo, glowMat);
-    nose.position.set(0.56, 0, 0);
-    group.add(nose);
-
-    // Neon side wing blades
-    const wingGeo = new THREE.BoxGeometry(0.66, 0.08, 0.62);
-    const wings = new THREE.Mesh(wingGeo, glowMat);
-    wings.position.set(-0.06, -0.02, 0);
-    group.add(wings);
-
-    // Canopy ridge
-    const canopy = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.16, 0.22), glowMat);
-    canopy.position.set(0.08, 0.14, 0);
-    group.add(canopy);
-
-    // Rear thruster flame (-X)
-    const flameGeo = new THREE.ConeGeometry(0.14, 0.55, 6);
-    flameGeo.rotateZ(Math.PI / 2);
-    const flameMat = new THREE.MeshBasicMaterial({
-      color: 0x70f4ff,
-      transparent: true,
-      opacity: 0.85,
-    });
-    const flameMesh = new THREE.Mesh(flameGeo, flameMat);
-    flameMesh.position.set(-0.62, 0, 0);
-    group.add(flameMesh);
-
+    const vehicleId = this.players.get(playerId)?.vehicleId ?? 'classic';
     return {
       playerId,
-      group,
-      bodyMaterials,
-      flameMesh,
-      color,
+      ...createVehicle(vehicleId, hexColor),
       x: 0,
       z: 0,
       heading: 0,
@@ -988,17 +951,14 @@ export class ArenaScene {
       c.group.rotation.x = c.bankRoll;
 
       // Boost visual flare and thruster elongation
-      const glowMat = c.bodyMaterials[1]!;
+      c.setThrusters(c.boosting, dt);
+      const glowMat = c.glow;
       if (c.boosting) {
         glowMat.emissive.lerp(BOOST_TINT_COLOR, 0.35);
         glowMat.emissiveIntensity = 2.2;
-        c.flameMesh.scale.set(1.5, 2.2, 1.5);
-        c.flameMesh.position.x = -0.82;
       } else {
         glowMat.emissive.lerp(c.color, 0.2);
         glowMat.emissiveIntensity = 1.15;
-        c.flameMesh.scale.set(1, 1, 1);
-        c.flameMesh.position.x = -0.62;
       }
     }
   }
