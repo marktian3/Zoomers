@@ -395,6 +395,172 @@ button:disabled {
   line-height: 1.45;
 }
 
+.player-item.lobby-player {
+  display: grid;
+  grid-template-columns: minmax(0, auto) auto 1fr;
+  column-gap: 8px;
+  padding: 6px 10px;
+  min-height: 40px;
+}
+
+.lobby-player .player-name {
+  overflow-wrap: anywhere;
+  gap: 7px;
+}
+
+.lobby-player .ready-tag {
+  grid-area: 1 / 3;
+  justify-self: end;
+}
+
+.vehicle-toggle,
+.vehicle-choices button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  background: #040712;
+  border: 1px solid #304465;
+  color: #bfefff;
+}
+
+.rider-options {
+  grid-area: 1 / 2;
+  display: flex;
+  gap: 5px;
+}
+
+.rider-options .color-toggle {
+  padding-left: 7px;
+  gap: 5px;
+}
+
+.color-toggle .swatch {
+  width: 17px;
+  height: 17px;
+}
+
+.vehicle-toggle {
+  padding-right: 6px;
+  gap: 2px;
+  font-size: 0.75rem;
+}
+
+.vehicle-toggle canvas {
+  width: 44px;
+}
+
+.vehicle-picker {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: min(248px, calc(100vw - 20px));
+  padding: 10px;
+  border: 1px solid rgba(0, 240, 255, 0.48);
+  border-radius: 14px;
+  background: rgba(5, 13, 29, 0.97);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 12px 38px #0009;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  visibility: hidden;
+}
+
+.vehicle-picker.positioned {
+  visibility: visible;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .vehicle-picker.positioned {
+    animation: picker-open 120ms ease-out;
+  }
+}
+
+@keyframes picker-open {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+.vehicle-choices,
+.paint-colors {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.vehicle-choices button {
+  flex-direction: column;
+  padding: 5px 2px 8px;
+  font-size: 0.78rem;
+}
+
+.vehicle-choices button:disabled {
+  opacity: 0.75;
+}
+
+.vehicle-choices small {
+  color: #ffd995;
+  margin-top: 3px;
+}
+
+.vehicle-choices canvas {
+  width: 100%;
+  max-width: 75px;
+}
+
+.vehicle-toggle:is(:hover, [aria-expanded="true"]),
+.vehicle-choices button:enabled:is(:hover, [aria-pressed="true"]) {
+  border-color: #00f0ff;
+}
+
+.paint-picker {
+  width: min(208px, calc(100vw - 20px));
+}
+
+.paint-colors {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px;
+}
+
+.paint-colors button {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  padding: 0;
+  background: transparent;
+}
+
+.paint-colors button:enabled:hover {
+  background: #ffffff12;
+}
+
+.paint-colors span {
+  width: 26px;
+  height: 26px;
+  line-height: 26px;
+  border-radius: 50%;
+  color: #030817;
+  font-size: 0.8rem;
+  font-weight: 900;
+}
+
+.paint-colors [aria-pressed="true"] span {
+  outline: 2px solid white;
+  outline-offset: 2px;
+}
+
+@media (max-width: 440px), (pointer: coarse) {
+  .color-toggle {
+    min-width: 42px;
+  }
+
+  .vehicle-toggle,
+  .vehicle-choices button {
+    min-height: 40px;
+  }
+}
+
 .player-list {
   list-style: none;
   margin: 0 0 16px;

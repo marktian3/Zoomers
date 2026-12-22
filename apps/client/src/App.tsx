@@ -2,12 +2,18 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
+  DEFAULT_VEHICLE_ACCESS,
+  type VehicleAccess,
+  PLAYER_COLORS,
+  VEHICLES,
+  type VehicleId,
   ROOM_CODE_LENGTH,
   TURBO_COOLDOWN_GAME_SEC,
   TURBO_DURATION_GAME_SEC,
@@ -213,6 +219,167 @@ function CheckIcon() {
   );
 }
 
+const colorNames = [
+  'Cyan', 'Red', 'Neon green', 'Yellow', 'Orange', 'Purple',
+  'Electric blue', 'Pink', 'White', 'Mint', 'Lavender', 'Emerald',
+];
+
+function positionPicker(trigger: HTMLElement, panel: HTMLElement) {
+  const rect = trigger.getBoundingClientRect();
+  const margin = 10;
+  const gap = 6;
+  const above = rect.top - margin - gap;
+  const below = window.innerHeight - rect.bottom - margin - gap;
+  const flip = below < panel.scrollHeight + 2 && above > below;
+  panel.style.maxHeight = Math.max(0, flip ? above : below) + 'px';
+  const left = rect.left + (rect.width - panel.offsetWidth) / 2;
+  panel.style.left = Math.max(margin, Math.min(left, window.innerWidth - panel.offsetWidth - margin)) + 'px';
+  panel.style.top = (flip ? rect.top - panel.offsetHeight - gap : rect.bottom + gap) + 'px';
+  panel.style.transformOrigin = flip ? 'bottom' : 'top';
+}
+
+function VehiclePicker({ scene, color, players, selected, access, onSelect, onColor }: {
+  players: RoomStateSnapshot['players'];
+  onColor: (color: string) => void;
+  scene: ArenaScene | null;
+  color: string;
+  selected: VehicleId;
+  access: VehicleAccess;
+  onSelect: (id: VehicleId) => void;
+}) {
+  const vehiclePanel = useId();
+  const colorPanel = useId();
+  const [openId, setOpenId] = useState<string | null>(null);
+  const thumbnail = useRef<HTMLCanvasElement>(null);
+  const label = `Change vehicle. Current vehicle: ${VEHICLES[selected]}`;
+
+  const colorLabel = `Change color. Current color: ${colorNames[PLAYER_COLORS.findIndex(hex => hex === color)]}`;
+
+  useEffect(() => {
+    if (thumbnail.current) scene?.renderVehiclePreview(thumbnail.current, selected, color);
+  }, [scene, selected, color]);
+
+  useLayoutEffect(() => {
+    if (!openId) return;
+    const panel = document.getElementById(openId);
+    const trigger = document.getElementById(openId + '-trigger');
+    if (!panel || !trigger) return;
+    const reposition = () => positionPicker(trigger, panel);
+    reposition();
+    panel.scrollTop = 0;
+    panel.classList.add('positioned');
+    if (openId === vehiclePanel && scene) {
+      for (const canvas of panel.querySelectorAll('canvas')) {
+        scene.renderVehiclePreview(canvas, canvas.dataset.vehicle as VehicleId, color);
+      }
+    }
+    window.addEventListener('resize', reposition);
+    window.addEventListener('scroll', reposition, true);
+    return () => {
+      panel.classList.remove('positioned');
+      window.removeEventListener('resize', reposition);
+      window.removeEventListener('scroll', reposition, true);
+    };
+  }, [openId, vehiclePanel, scene, color]);
+
+  function trackToggle(panel: HTMLDivElement) {
+    const id = panel.id;
+    if (panel.matches(':popover-open')) setOpenId(id);
+    else setOpenId(current => current === id ? null : current);
+  }
+
+  return (
+    <>
+      <div className="rider-options">
+        <button
+          type="button"
+          id={vehiclePanel + '-trigger'}
+          className="vehicle-toggle"
+          aria-label={label}
+          title="Change vehicle"
+          aria-expanded={openId === vehiclePanel}
+          popoverTarget={vehiclePanel}
+        >
+          <canvas ref={thumbnail} width={100} height={60} aria-hidden="true" />
+          <span aria-hidden="true">{openId === vehiclePanel ? '▴' : '▾'}</span>
+        </button>
+        <button
+          type="button"
+          id={colorPanel + '-trigger'}
+          className="vehicle-toggle color-toggle"
+          aria-label={colorLabel}
+          title={colorLabel}
+          aria-expanded={openId === colorPanel}
+          popoverTarget={colorPanel}
+        >
+          <span className="swatch" style={{ backgroundColor: color }} />
+          <span aria-hidden="true">{openId === colorPanel ? '▴' : '▾'}</span>
+        </button>
+      </div>
+      <div
+        id={vehiclePanel}
+        className="vehicle-picker"
+        popover="auto"
+        onToggle={event => trackToggle(event.currentTarget)}
+      >
+        <div className="vehicle-choices" role="group" aria-label="Vehicle">
+          {(Object.keys(VEHICLES) as VehicleId[]).map((id) => {
+            const locked = access[id] !== 'available';
+            return (
+              <button
+                key={id}
+                type="button"
+                disabled={locked}
+                aria-label={VEHICLES[id]}
+                aria-pressed={selected === id}
+                popoverTarget={vehiclePanel}
+                popoverTargetAction="hide"
+                onClick={() => { if (selected !== id) onSelect(id); }}
+              >
+                <canvas data-vehicle={id} width={150} height={90} aria-hidden="true" />
+                {locked && (
+                  <small>{access[id] === 'purchase_required' ? 'Purchase required' : 'Unavailable'}</small>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <div
+        id={colorPanel}
+        className="vehicle-picker paint-picker"
+        popover="auto"
+        onToggle={event => trackToggle(event.currentTarget)}
+      >
+        <div className="paint-colors" role="group" aria-label="Vehicle color">
+          {PLAYER_COLORS.map((hex, index) => {
+            const active = hex === color;
+            const taken = !active && players.some((player) => player.color === hex);
+            const label = colorNames[index] + (taken ? ' (taken)' : '');
+            return (
+              <button
+                key={hex}
+                type="button"
+                title={label}
+                aria-label={label}
+                aria-pressed={active}
+                disabled={taken}
+                popoverTarget={colorPanel}
+                popoverTargetAction="hide"
+                onClick={() => { if (!active) onColor(hex); }}
+              >
+                <span style={{ backgroundColor: hex }} aria-hidden="true">
+                  {active ? '✓' : taken ? '×' : ''}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+}
+
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sceneRef = useRef<ArenaScene | null>(null);
@@ -267,6 +434,7 @@ export function App() {
   const [copyFeedbackState, setCopyFeedbackState] = useState<'copied' | 'failed' | null>(null);
   const [copyStatusText, setCopyStatusText] = useState('');
   const [playerId, setPlayerId] = useState<string | null>(null);
+  const [vehicleAccess, setVehicleAccess] = useState<VehicleAccess>(DEFAULT_VEHICLE_ACCESS);
   const [room, setRoom] = useState<RoomStateSnapshot | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [countdown, setCountdown] = useState<number | 'GO' | null>(null);
@@ -381,6 +549,7 @@ export function App() {
       setConnectionState('connecting');
       setAdmission(message);
     } else {
+      if (message.type === 'set_color') setErrorMessage(null);
       multiplayerRef.current?.send(message);
     }
   }, []);
@@ -651,6 +820,7 @@ export function App() {
       case 'room_joined': {
         playerIdRef.current = message.playerId;
         setPlayerId(message.playerId);
+        setVehicleAccess(message.vehicleAccess ?? DEFAULT_VEHICLE_ACCESS);
         sceneRef.current?.setPlayers(message.room.players);
         setRoom(message.room);
         setInvitedRoomCode(null);
@@ -906,6 +1076,8 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Escape') {
         if (e.repeat || e.defaultPrevented) return;
+        // Let Escape dismiss the native picker before the settings shortcut handles it.
+        if (document.querySelector('.vehicle-picker:popover-open')) return;
         const now = performance.now();
         if (
           now - lastLockAutoOpenMsRef.current < 200 ||
@@ -1556,15 +1728,28 @@ export function App() {
 
                   <ul className="player-list">
                     {room.players.map((player) => (
-                      <li key={player.id} className="player-item">
+                      <li key={player.id} className="player-item lobby-player">
                         <span className="player-name">
-                          <span className="swatch" style={{ backgroundColor: player.color }} />
+                          {player.id !== playerId && (
+                            <span className="swatch" style={{ backgroundColor: player.color }} />
+                          )}
                           <span>
                             {player.name}
                             {player.isHost ? ' (Host)' : ''}
                             {player.id === playerId ? ' • You' : ''}
                           </span>
                         </span>
+                        {player.id === playerId && (
+                          <VehiclePicker
+                            scene={sceneRef.current}
+                            color={player.color}
+                            players={room.players}
+                            access={vehicleAccess}
+                            onColor={(color) => sendMessage({ type: 'set_color', color })}
+                            selected={player.vehicleId ?? 'classic'}
+                            onSelect={(vehicleId) => sendMessage({ type: 'set_vehicle', vehicleId })}
+                          />
+                        )}
                         <span
                           className="ready-tag"
                           style={{ color: player.isReady ? '#39ff14' : '#8ca8cc' }}
